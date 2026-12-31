@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from . import ui, vm
+from . import changes, native, ui, vm, wire
 from .project import SAFE_ENV
 
 CONFIG = Path(__file__).with_name("session.conf")
@@ -50,8 +50,12 @@ def socket_path(service):
 
 def environment():
     # Don't persist the caller's environment or credentials in the tmux server.
+    term = os.environ.get("TERM", "xterm-256color")
+    # SSH forwards TERM, but the server may lack Ghostty's terminfo entry.
+    if term == "xterm-ghostty":
+        term = "xterm-256color"
     env = {**SAFE_ENV, "HOME": pwd.getpwuid(os.getuid()).pw_dir, "LC_ALL": "C.UTF-8",
-           "SHELL": "/bin/sh", "BLASTDOOR_TMUX": "1", "TERM": os.environ.get("TERM", "xterm-256color")}
+           "SHELL": "/bin/sh", "TERM": term}
     if "NO_COLOR" in os.environ or env["TERM"] == "dumb":
         env["NO_COLOR"] = "1"
     return env
@@ -129,14 +133,54 @@ def resolve(target):
     return sessions[0]
 
 
+def access(target, action):
+    session = resolve(target)
+    meta = changes.metadata(session)
+    shell = action == "bash"
+    if shell and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise RuntimeError("Bash requires an interactive terminal")
+    with vm.connect(session.service.unit, wire.ACCESS_PORT, wire.ACCESS) as sock:
+        if (wire.receive(sock, (b"H",))[1].hex() != meta["token"] or not still_running(session)):
+            raise RuntimeError("Session changed. Check blastdoor ls")
+        if shell:
+            ui.note("Guest Bash in /work. Exit or press Ctrl-] to close just this shell.")
+            wire.send(sock, b"S")
+            size = native.dimensions()
+            wire.send(sock, b"W", size)
+            native.terminal(sock, size)
+        else:
+            wire.send(sock, b"D")
+            patch = changes.receive(sock, meta)
+            changes.show(patch, action == "export")
+    return 0
+
+
+def _restore_history(session, env):
+    # Load the terminal overrides before tmux opens the attaching client's tty.
+    # Include row zero then discard it. tmux clamps negative row numbers to
+    # zero when history is empty, and will paint the visible pane itself.
+    cmd = tmux(session.service, "source-file", str(CONFIG), ";",
+               "capture-pane", "-p", "-S", "-1000", "-E", "0", "-t", f"={session.name}:")
+    result = subprocess.run(cmd, env=env, capture_output=True, timeout=5)
+    if result.returncode:
+        raise RuntimeError("Could not prepare the terminal. Check blastdoor ls")
+    history, _, _ = result.stdout.removesuffix(b"\n").rpartition(b"\n")
+    if history:
+        print(ui.display(history.decode("utf-8", "replace")))
+    # tmux clears the visible rows on entry. Push the replay into the local
+    # terminal's scrollback first, including the last line of detached output.
+    print("\n" * (shutil.get_terminal_size().lines - 1), end="", flush=True)
+
+
 def attach(target):
     session = resolve(target)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise RuntimeError("Attaching requires an interactive terminal")
-    ui.note("Detach with Ctrl+B then d. The session timer continues.")
+    env = environment()
+    ui.note("Ctrl+B then d detaches.")
+    _restore_history(session, env)
     # Direct exec gives tmux control of the terminal, including resize and signals.
-    os.execve(TMUX, tmux(session.service, "source-file", str(CONFIG), ";",
-                         "attach-session", "-E", "-t", "=" + session.name), environment())
+    os.execve(TMUX, tmux(session.service, "attach-session", "-E", "-t", "=" + session.name), env)
 
 
 class Busy(RuntimeError):

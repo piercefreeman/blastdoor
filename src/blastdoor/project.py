@@ -110,6 +110,7 @@ class Entry:
     path: str
     oid: str
     size: int
+    executable: bool = False
 
 
 def excluded(name):
@@ -147,7 +148,7 @@ class Snapshot:
             self.total += int(size)
             if self.total > MAX_BYTES or len(self.entries) >= MAX_FILES:
                 raise ValueError("Narrow scope to at most 64 MiB and 10,000 files")
-            self.entries.append(Entry(name, oid.decode(), int(size)))
+            self.entries.append(Entry(name, oid.decode(), int(size), mode == b"100755"))
         if not self.entries:
             raise ValueError("No eligible tracked files in scope")
 

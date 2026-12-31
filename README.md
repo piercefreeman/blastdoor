@@ -98,18 +98,23 @@ hidden key prompt is waiting when you attach. Model authentication can still
 fail after startup. A session consumes resources and session time even when
 detached.
 
-- **Scroll** with the trackpad or mouse wheel. Attached sessions send wheel
-  events to fullscreen applications requesting mouse input. Otherwise, wheel
-  up opens tmux history. Scroll back to the bottom or press Escape or q to
-  return to the live view. Ctrl+B followed by Page Up also opens history.
-  If another tmux server is intercepting the wheel, attach from a plain
-  terminal. Reattaching reloads the private bindings.
+- **Scroll and select** with your terminal’s normal gestures. In Ghostty on
+  macOS, scroll with the trackpad, drag to select, press ⌘C to copy and ⌘V
+  to paste. Ctrl+C still interrupts a command in a shell. Guests built with
+  0.10.1 or later run Claude Code inline so output goes into scrollback.
 - **Detach** with Ctrl+B followed by lowercase d. The terminal, scrollback and
   chat stay alive. If already inside tmux with its default prefix, press Ctrl+B
   twice before d to send the prefix through the outer session.
 - **Resume** with `blastdoor attach` when there is one background session.
   With multiple sessions use the ID shown by `blastdoor ls`. The runtime
-  (`reader` or `claude-code`) is listed separately.
+  (`reader` or `claude-code`) is listed separately. Each attach replays up to
+  1,000 rows of earlier output into local scrollback as plain text. That
+  output can remain in your terminal after detaching or stopping the VM.
+- **Copy with the keyboard in tmux** by pressing Ctrl+B then [,
+  move with the arrows, press Space to begin a selection and Enter to copy.
+  Ctrl+B then ] pastes the tmux buffer. Terminals supporting OSC 52 can
+  receive the selection on the system clipboard. Guest clipboard sequences
+  remain blocked.
 - **Monitor** with `blastdoor status example-project --watch`.
 - **Stop** with `blastdoor stop example-project`.
 - **Foreground** sessions use `blastdoor run native.yml --foreground` (or
@@ -125,6 +130,51 @@ work when no name matches and exactly one session uses that runtime.
 Processes under the same login account can access a detached terminal. Treat
 it as sensitive. Detaching doesn't extend the time limit, and reboot or login
 session cleanup can terminate the controller.
+
+## Open a shell and take fixes out
+
+For Claude Code profiles with `bash: true`, the 0.10.0 guest creates a
+writable copy of the selected snapshot at `/work` after bootstrap. Claude
+and your shells start there and share files, dependencies, the Claude login
+and the existing API relay. The original at `/workspace` stays read-only.
+The copy lives on a separate 160 MiB RAM filesystem with `noexec` set.
+The host checkout is never mounted. Reader sessions do not provide a shell.
+
+Update the stopped guest once with `blastdoor bootstrap` as root, then
+start a fresh session. From another host terminal, run the following.
+
+```sh
+blastdoor attach example-project --bash
+```
+
+This opens a fresh unprivileged Bash prompt, even while Claude is attached.
+Run commands such as `python -m pytest`. Use `exit`, Ctrl+D or Ctrl+]
+to close just this shell. Files persist for the life of the VM. Shell
+variables and the current directory are local to each shell.
+
+**Export before stopping the VM.** Pause editing while exporting. Run these
+commands on the host from the project checkout.
+
+```sh
+blastdoor diff example-project
+blastdoor export example-project > ../fixes.patch
+git apply --stat ../fixes.patch
+git apply --check ../fixes.patch
+```
+
+Review the saved patch, including new files, for unintended edits and secrets.
+After review, `git apply ../fixes.patch` applies it to the checkout. The check
+only tests applicability. Blastdoor never applies a patch automatically.
+
+The host requests the changes over a separate vsock connection and checks
+original bytes against the upload hashes. It builds a unified diff for UTF-8
+text additions, edits and deletions within the selected scope. Links, binary
+changes, excluded paths and special files are rejected. Mode-only changes
+are ignored. New untracked Python cache directories and the managed native
+extension link are omitted. Limits are 128 changes, 2 MiB and 100,000 newlines per file version,
+8 MiB of combined inputs and 8 MiB of patch output. Treat the result as
+untrusted. A compromised guest could omit changes or include unrelated
+content in an otherwise valid edit.
 
 ## Run multiple sessions of the same runtime
 
@@ -224,7 +274,8 @@ limit is 8 KiB. After any initial offline install, the script runs in one
 unprivileged Bash process with `-euo pipefail` and a 30-second budget.
 The starting directory is the read-only snapshot at `/workspace`. Variables
 and directory changes carry across lines within that shell. Claude starts
-in `/workspace` with a fresh environment. Files in `/tmp` and `$HOME` survive
+in `/work` for Bash-enabled sessions and `/workspace` otherwise, with a fresh
+environment. Files in `/tmp` and `$HOME` survive
 for the session. Both writable directories have `noexec` set. To install
 a reviewed pure Python wheel from the snapshot, use a command such as
 `python -m pip install --no-deps ./wheels/example_pkg-1.0-py3-none-any.whl`.
@@ -327,7 +378,7 @@ blastdoor test native.yml && blastdoor run native.yml
 
 Use `/model` to choose a model or Shift+Tab to cycle available permission modes.
 Built-in slash commands are enabled. Project `.claude` directories stay excluded.
-Ctrl-] ends the native VM session. To monitor the example session, run
+Ctrl-] in Claude's terminal ends the VM session. To monitor the example session, run
 `blastdoor status example-project --watch`.
 Token and request limits from the reader are unavailable in native mode.
 

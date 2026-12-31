@@ -45,10 +45,11 @@ def populate(root):
         dest.chmod(mode)
         return dest
 
-    for directory in ("dev", "proc", "home/claude", "tmp", "workspace", "opt/deps"):
+    for directory in ("dev", "proc", "home/claude", "tmp", "workspace", "work", "opt/deps"):
         (root / directory).mkdir(parents=True)
     put("init", vm.HOST / "claude-init", 0o755)
     put("trusted/guest.py", vm.HOST / "native_guest.py")
+    put("trusted/guest_access.py", vm.HOST / "guest_access.py")
     put("trusted/guest_deps.py", vm.HOST / "guest_deps.py")
     put("usr/bin/uv", "/usr/local/bin/uv", 0o755)
     for name in ("pip", "pip3"):

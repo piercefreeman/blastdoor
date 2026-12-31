@@ -10,6 +10,7 @@ $bb mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /proc
 [ "$($bb cat /proc/sys/kernel/modules_disabled)" = 1 ] || echo 1 >/proc/sys/kernel/modules_disabled
 [ ! -e /proc/sys/user/max_user_namespaces ] || echo 0 >/proc/sys/user/max_user_namespaces
 $bb mount -t tmpfs -o nosuid,nodev,noexec,size=96m,mode=0755 tmpfs /workspace
+$bb mount -t tmpfs -o nosuid,nodev,noexec,size=160m,mode=0700,uid=65534,gid=65534 tmpfs /work
 $bb mount -t tmpfs -o nosuid,nodev,noexec,size=384m,mode=1777 tmpfs /tmp
 $bb mount -t tmpfs -o nosuid,nodev,noexec,size=128m,mode=0700,uid=65534,gid=65534 tmpfs /home/claude
 $bb ifconfig lo 127.0.0.1 up

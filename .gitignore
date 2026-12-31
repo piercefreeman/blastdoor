@@ -103,6 +103,8 @@ __marimo__/
 .env.*
 .envrc
 *.local
+*.patch
+*.diff
 *.log
 *.bak
 *.swp

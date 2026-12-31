@@ -22,6 +22,12 @@ def parser():
     cmds.add_parser("ls", help="list background sessions")
     attach = cmds.add_parser("attach", help="open a running terminal (Ctrl+B then d to detach)")
     attach.add_argument("session", nargs="?", help="session ID (profile name)")
+    attach.add_argument("--bash", action="store_true", help="open a separate Bash shell in the same guest")
+    attach.add_argument("--no-mouse", action="store_true", help=argparse.SUPPRESS)  # Legacy, now the default.
+    for action, help_text in (("diff", "preview text changes in the running guest"),
+                              ("export", "write a Git patch to stdout")):
+        command = cmds.add_parser(action, help=help_text)
+        command.add_argument("session", nargs="?", help="session ID (profile name)")
     bootstrap = cmds.add_parser("bootstrap", help="install the current local guest and host service")
     bootstrap.add_argument("--reader", action="store_true", help="install the reader (default Claude Code)")
     bootstrap.add_argument("--slot", type=int, default=1, help="host service number, 1 to 99 (default 1)")
@@ -124,6 +130,8 @@ def plan(profile, files):
     if profile.runtime == "claude-code":
         ui.field("Access", "Ephemeral Claude login, API and OAuth relay")
         ui.field("Tools", "Read, Glob, Grep" + (", Bash (manual mode)" if profile.bash else ""))
+        if profile.bash:
+            ui.field("Work", "/work (disposable copy), /workspace (read-only original)")
         if "uv" in dict(profile.bootstrap):
             module, locked = wheels.plan(snapshot, profile.bootstrap)
             size = ui.size(sum(w.size for w in locked))
@@ -148,7 +156,11 @@ def run(args, key):
         sessions.listing()
         return 0
     if args.action == "attach":
+        if args.bash:
+            return sessions.access(args.session, "bash")
         return sessions.attach(args.session)
+    if args.action in ("diff", "export"):
+        return sessions.access(args.session, args.action)
     if args.action in ("status", "stop", "doctor", "setup"):
         service = vm.Service("claude-code" if args.claude else "reader",
                              1 if args.slot is None else args.slot)

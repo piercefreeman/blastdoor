@@ -19,7 +19,7 @@ import threading
 import time
 import tty
 
-from . import bootstrap, ui, vm, wheels, wire
+from . import bootstrap, changes, ui, vm, wheels, wire
 from .image import SERVICE, VERSION
 
 
@@ -53,7 +53,7 @@ def login(home):
         return data
 
 
-def upload(sock, snapshot, packages=None):
+def upload(sock, snapshot, packages=None, originals=None):
     if packages is not None:
         wheels.negotiate(sock)
     sock.sendall(struct.pack("!I", len(snapshot.entries)))
@@ -61,14 +61,17 @@ def upload(sock, snapshot, packages=None):
         name = entry.path.encode()
         sock.sendall(struct.pack("!HI", len(name), len(blob)) + name)
         sock.sendall(blob)
-        if wire.take(sock, 32) != hashlib.sha256(blob).digest():
+        digest = hashlib.sha256(blob).digest()
+        if originals is not None:
+            originals[entry.path] = (digest.hex(), entry.executable)
+        if wire.take(sock, 32) != digest:
             raise ConnectionError("Guest snapshot hash mismatch")
     if packages is not None:
         wheels.send(sock, *packages)
     tag, version = wire.receive(sock, (b"R", b"E"))
     if tag != b"R" or not version.startswith(VERSION.encode() + b" "):
         raise ConnectionError("Guest CLI preflight failed")
-    return version.endswith(bootstrap.CAPABILITY)
+    return version
 
 
 def configure(sock, profile, supported):
@@ -159,13 +162,10 @@ def tunnel(limit, unit):
 
 class Screen:
     """Stream visible text and allowlisted TUI controls across arbitrary PTY frames."""
-    CSI = re.compile(r"(?:[0-9;:]*[ABCDEFGHJKLMPSTXdfmsu]|\?(?:25|1049|2004)[hl])")
+    # Allow erasing the display, never the terminal's saved scrollback (CSI 3 J).
+    CSI = re.compile(r"(?:[0-9;:]*[ABCDEFGHKLMPSTXdfmsu]|[012]?J|\?(?:25|1049|2004)[hl])")
 
-    # Wheel events reach Claude through explicit bindings on the private tmux server.
-    MOUSE = re.compile(r"\?(?:1000|1002|1003|1006)[hl]")
-
-    def __init__(self, *, mouse=False):
-        self.mouse = mouse
+    def __init__(self):
         # Recognize raw 8-bit control bytes without mistaking UTF-8 continuations for them.
         self.decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
         self.state = "text"
@@ -201,7 +201,7 @@ class Screen:
             elif self.state == "csi":
                 if "@" <= c <= "~":
                     sequence = self.params + c if self.params is not None else ""
-                    if self.CSI.fullmatch(sequence) or (self.mouse and self.MOUSE.fullmatch(sequence)):
+                    if self.CSI.fullmatch(sequence):
                         out.append("\x1b[" + sequence)
                     self.state = "text"
                 elif self.params is not None:
@@ -232,7 +232,12 @@ def interactive(sock, model, on_ready, unit):
         wire.send(sock, b"C", data)
     finally:
         data[:] = bytes(len(data))
-    screen = Screen(mouse=os.environ.get("BLASTDOOR_TMUX") == "1")
+    terminal(sock, size, unit, on_ready)
+
+
+def terminal(sock, size, unit=None, on_ready=lambda: None):
+    # Shell connections never accept proxy requests and never carry a login.
+    screen = Screen()
     limit = threading.BoundedSemaphore(12)
     saved = termios.tcgetattr(0)
     try:
@@ -245,14 +250,14 @@ def interactive(sock, model, on_ready, unit):
                 if tag == b"O":
                     sys.stdout.write(screen.render(data))
                     sys.stdout.flush()
-                elif tag == b"N":
+                elif tag == b"N" and unit is not None:
                     if not limit.acquire(blocking=False):
                         raise ConnectionError("Claude relay concurrency limit reached")
                     threading.Thread(target=tunnel, args=(limit, unit), daemon=True).start()
                 elif tag == b"X" and data == b"\0":
                     return
                 else:
-                    raise ConnectionError("Claude Code stopped with an error")
+                    raise ConnectionError("Claude Code stopped with an error" if unit else "Guest shell ended unexpectedly")
             if 0 in ready:
                 data = os.read(0, 4096)
                 if not data or b"\x1d" in data:  # Ctrl-] is always local.
@@ -264,8 +269,6 @@ def interactive(sock, model, on_ready, unit):
                 size = new
     finally:
         termios.tcsetattr(0, termios.TCSAFLUSH, saved)
-        if screen.mouse:
-            sys.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")
         print("\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m", flush=True)
 
 
@@ -275,18 +278,21 @@ def run(profile, snapshot, testing, report, ready=lambda: None, *, unit=SERVICE)
     with vm.slot(unit), vm.connect(unit, 4050, wire.HELLO) as sock:
         signal.alarm(profile.minutes * 60)
         try:
-            supported = upload(sock, snapshot, packages)
-            configure(sock, profile, supported)
-            if testing:
-                wire.send(sock, b"T")
-                if wire.receive(sock, (b"X", b"E")) != (b"X", b"\0"):
-                    raise ConnectionError("Guest tool checks failed")
-                ui.done("Verified", f"snapshot and Claude Code {VERSION}")
-                ui.note("No login or relay used.")
-            else:
-                report(f"{profile.name} | Claude Code | {profile.model} | {profile.minutes} min")
-                print("Claude Code receives your session and can share project text with Anthropic.", flush=True)
-                ui.note("Ctrl-] disconnects.")
-                interactive(sock, profile.model, ready, unit)
+            originals = {} if profile.bash else None
+            version = upload(sock, snapshot, packages, originals)
+            configure(sock, profile, version.endswith(bootstrap.CAPABILITY))
+            with changes.enable(sock, profile, snapshot, unit, originals,
+                                version.endswith(wire.ACCESS + bootstrap.CAPABILITY)):
+                if testing:
+                    wire.send(sock, b"T")
+                    if wire.receive(sock, (b"X", b"E")) != (b"X", b"\0"):
+                        raise ConnectionError("Guest tool checks failed")
+                    ui.done("Verified", f"snapshot and Claude Code {VERSION}")
+                    ui.note("No login or relay used.")
+                else:
+                    report(f"{profile.name} | Claude Code | {profile.model} | {profile.minutes} min")
+                    print("Claude Code receives your session and can share project text with Anthropic.", flush=True)
+                    ui.note("Ctrl-] disconnects.")
+                    interactive(sock, profile.model, ready, unit)
         finally:
             signal.alarm(0)

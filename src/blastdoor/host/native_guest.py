@@ -20,9 +20,10 @@ import time
 
 if __name__ == "__main__":
     sys.path.insert(0, "/trusted")
-    import bootstrap, wire
+    import bootstrap, guest_access, wire
 else:
     from blastdoor import bootstrap, wire
+    from blastdoor.host import guest_access
 
 HOME = Path("/home/claude")
 PACKAGES = Path("/opt/packages")
@@ -31,6 +32,7 @@ PROXY = "http://127.0.0.1:8585"
 ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "USER": "claude", "LOGNAME": "claude",
        "TERM": "xterm-256color", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
        "HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "NO_PROXY": "localhost,127.0.0.1",
+       "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN": "1",
        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
        "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
        "UV_OFFLINE": "1", "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
@@ -229,6 +231,7 @@ def provision(conn):
     require(flags & required == required and not flags & os.ST_NOEXEC)
     shutil.rmtree(inbox)
     wire.send(conn, b"D")
+    return module
 
 
 def ingest(conn, root, *, wheels=False):
@@ -314,7 +317,7 @@ def proxy(server, gateway, control):
     threading.Thread(target=bridge, args=(client, tunnel), daemon=True).start()
 
 
-def launch(control, gateway, model, size, args, env):
+def launch(control, gateway, model, size, access, args, env):
     local = socket.socket()
     local.bind(("127.0.0.1", 8585))
     local.listen(16)
@@ -322,8 +325,22 @@ def launch(control, gateway, model, size, args, env):
     if not pid:
         termios.tcsetwinsize(0, size)
         os.execve(args[0], [*args, "--model", model], env)
+    readers = [fd, control, local]
+    children = []
+    if access:
+        server, token, link = access
+        readers.append(server)
     while True:
-        ready, _, _ = select.select([fd, control, local], [], [])
+        ready, _, _ = select.select(readers, [], [])
+        if access and server in ready:
+            children = [p for p in children if p.poll() is None]
+            with accept(server) as client:
+                if len(children) < 4:
+                    # No Claude PTY, relay or control descriptors enter the helper.
+                    children.append(subprocess.Popen(
+                        ["/usr/bin/python3", "-ISB", "/trusted/guest_access.py",
+                         str(client.fileno()), token.hex(), link],
+                        env=env, close_fds=True, pass_fds=(client.fileno(),)))
         if control in ready:
             tag, data = wire.receive(control, (b"I", b"W"))
             if tag == b"W":
@@ -352,8 +369,7 @@ def run(conn):
     with_deps = ingest(conn, WORK, wheels=True)
     subprocess.run(["/bin/busybox", "mount", "-o", "remount,ro,nodev,nosuid,noexec", "tmpfs", WORK], check=True)
     require(os.statvfs(WORK).f_flag & os.ST_RDONLY)
-    if with_deps:
-        provision(conn)
+    module = provision(conn) if with_deps else ""
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
     os.setgroups([])
@@ -366,7 +382,7 @@ def run(conn):
     os.close(slave)
     version = subprocess.check_output([*COMMAND, "--version"], env=ENV, timeout=15)
     require(version.startswith(b"2.1.358 "))
-    wire.send(conn, b"R", version[:64] + bootstrap.CAPABILITY)
+    wire.send(conn, b"R", version[:64] + b"\n" + wire.ACCESS + bootstrap.CAPABILITY)
     args = COMMAND
     env = {k: v for k, v in ENV.items() if not k.endswith("_PROXY")}
     if with_deps:
@@ -377,6 +393,15 @@ def run(conn):
         args = configure(conn, model, env)
         if args is None:
             return
+        action, model = wire.receive(conn, (b"T", b"M", b"A"))
+    access = None
+    if action == b"A":
+        require(len(model) == 16 and "Read,Glob,Grep,Bash" in args)
+        link = guest_access.prepare(env, module)
+        args[-1] += (" Use Bash to edit the disposable copy in /work, your current directory. "
+                     "Only text changes in /work can be exported by the host.")
+        access = (listener(wire.ACCESS_PORT), model, link)
+        wire.send(conn, b"A")
         action, model = wire.receive(conn, (b"T", b"M"))
     if action == b"T":
         subprocess.run(["/usr/bin/blastdoor-check", "--tools-only"], env=env, check=True, timeout=10)
@@ -387,7 +412,7 @@ def run(conn):
         _, size = wire.receive(conn, (b"W",))
         _, credentials = wire.receive(conn, (b"C",))
         store(HOME, credentials)
-        launch(conn, gateway, model.decode(), struct.unpack("!HH", size), args, ENV | env)
+        launch(conn, gateway, model.decode(), struct.unpack("!HH", size), access, args, ENV | env)
 
 
 if __name__ == "__main__":

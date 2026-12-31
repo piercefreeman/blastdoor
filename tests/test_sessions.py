@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from unittest.mock import patch
@@ -196,19 +197,40 @@ class Sessions(unittest.TestCase):
             sys.stdin, "isatty", return_value=True
         ), patch.object(sys.stdout, "isatty", return_value=True), patch.object(
             os, "execve"
-        ) as execute, patch.object(vm, "system") as system:
+        ) as execute, patch.object(vm, "system") as system, patch.dict(os.environ, TERM="xterm-ghostty"), \
+                patch.object(sessions, "_restore_history") as restore:
             sessions.attach(None)
             _, argv, env = execute.call_args.args
             self.assertIn(str(sessions.socket_path(vm.CLAUDE)), argv)
             self.assertEqual(argv[-4:], ["attach-session", "-E", "-t", "=example"])
-            self.assertIn("source-file", argv)
-            self.assertEqual(env["BLASTDOOR_TMUX"], "1")
+            restore.assert_called_once_with(self.native, env)
+            self.assertEqual(env["TERM"], "xterm-256color")
             self.assertNotIn("ANTHROPIC_API_KEY", env)
             with patch.object(sessions, "lookup", side_effect=[self.native, None]):
                 cli.run(cli.parser().parse_args(["stop", "example"]), None)
             system.assert_called_once_with("stop", unit=image.SERVICE)
             cli.run(cli.parser().parse_args(["stop"]), None)
             system.assert_called_with("stop", unit=vm.UNIT)
+
+    def test_restore_scrollback_before_attach(self):
+        self.enterContext(patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 4))))
+        self.enterContext(patch("os.access", return_value=True))
+        for captured, expected in [
+            (b"visible only\n", ""),
+            (b"one\ntwo\nvisible\n", "one\ntwo\n"),
+            (b"old\n\n", "old\n"),
+            (b"\x1b[?1002htext\x1b]52;c;x\x07\nvisible\n", r"\u001b[?1002htext\u001b]52;c;x\u0007" + "\n"),
+        ]:
+            result = subprocess.CompletedProcess([], 0, captured, b"")
+            with self.subTest(captured=captured), patch("subprocess.run", return_value=result) as run, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                sessions._restore_history(self.native, sessions.environment())
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("source-file"):], [
+                    "source-file", str(sessions.CONFIG), ";",
+                    "capture-pane", "-p", "-S", "-1000", "-E", "0", "-t", "=example:",
+                ])
+                self.assertEqual(out.getvalue(), expected + "\n" * 3)
 
     def test_conflicting_start(self):
         with patch.object(sessions, "lookup", return_value=replace(self.native, name="test")):
@@ -313,7 +335,12 @@ raise SystemExit(worker.main())
     def test_tmux_reattach_when_available(self):
         if not os.access(sessions.TMUX, os.X_OK):
             self.skipTest("tmux not installed")
-        cmd = sessions.tmux(vm.READER, "new-session", "-d", "-s", "test", "/bin/cat", "-", start=True)
+        # Simulate output while detached and a legacy controller that still requests mouse input.
+        app = ("import os, tty; tty.setraw(0); "
+               "os.write(1, b'old line\\r\\n' * 40 + b'\\x1b[?1002h\\x1b[?1006h\\x1b[?2004hready'); "
+               "os.read(0, 1)")
+        cmd = sessions.tmux(vm.READER, "new-session", "-d", "-s", "test", "-x", "80", "-y", "24",
+                            sys.executable, "-I", "-c", app, start=True)
         result = subprocess.run(cmd, env=sessions.environment(), capture_output=True, text=True, timeout=5)
         if result.returncode and "Operation not permitted" in result.stderr:
             self.skipTest("sandbox blocks tmux Unix sockets")
@@ -322,24 +349,32 @@ raise SystemExit(worker.main())
         def tmux_output(*args):
             return subprocess.check_output(sessions.tmux(vm.READER, *args),
                                            env=sessions.environment(), text=True, timeout=5)
-        self.assertEqual(tmux_output("show-options", "-gv", "mouse").strip(), "on")
-        tmux_output("list-keys", "-T", "root", "WheelUpPane")
-        tmux_output("list-keys", "-T", "copy-mode", "WheelDownPane")
+        self.assertEqual(tmux_output("show-options", "-gv", "mouse").strip(), "off")
+        tmux_output("list-keys", "-T", "copy-mode", "PageDown")
+        for _ in range(30):
+            if "ready" in tmux_output("capture-pane", "-p"):
+                break
+            time.sleep(.05)
         self.assertEqual(sessions.resolve(None).name, "test")
         for _ in range(2):
             master, slave = pty.openpty()
             self.addCleanup(os.close, master)
             self.addCleanup(os.close, slave)
-            env = sessions.environment() | {"TERM": "xterm-256color"}
-            proc = subprocess.Popen(sessions.tmux(vm.READER, "attach-session", "-E", "-t", "=test"),
+            termios.tcsetwinsize(slave, (24, 80))
+            env = sessions.environment() | {"TERM": "xterm-ghostty"}
+            script = ("from blastdoor import sessions, vm; from pathlib import Path; import sys; "
+                      "vm.SYSTEM = vm.RUNTIME = Path(sys.argv[1]); sessions.attach('test')")
+            proc = subprocess.Popen([sys.executable, "-I", "-c", script, str(self.root)],
                                     stdin=slave, stdout=slave, stderr=slave, env=env)
             self.addCleanup(proc.wait)
             self.addCleanup(proc.kill)
-            self.assertTrue(select.select([master], [], [], 3)[0])
-            for _ in range(30):
-                if sessions.resolve(None).attached:
-                    break
-                time.sleep(.05)
+            data = b""
+            while b"ready" not in data and select.select([master], [], [], 3)[0]:
+                data += os.read(master, 8192)
+            self.assertIn(b"ready", data)
+            self.assertIn(b"old line", data.split(b"\x1b[H")[0])
+            self.assertIn(b"\x1b[?2004h", data)
+            self.assertNotRegex(data, rb"\x1b\[\?(?:47|1047|1049|100[0236])h")
             self.assertTrue(sessions.resolve(None).attached)
             os.write(master, b"\x02d")
             self.assertEqual(proc.wait(timeout=4), 0)

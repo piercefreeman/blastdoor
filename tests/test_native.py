@@ -224,13 +224,13 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(screen.render(b"\x1b[?25l\x1b[2K\r\x1b[?25h"), "\x1b[?25l\x1b[2K\r\x1b[?25h")
         self.assertEqual(screen.render(b"\x1b[" + b"1" * 300 + b"mvisible"), "visible")
 
-    def test_mouse_modes_only_in_private_terminal(self):
-        enable = b"\x1b[?1000h\x1b[?1006h"
-        self.assertEqual(native.Screen().render(enable), "")
-        screen = native.Screen(mouse=True)
-        self.assertEqual(screen.render(enable[:5]) + screen.render(enable[5:]), enable.decode())
-        self.assertEqual(screen.render(b"\x1b[?1004h\x1b]52;c;clipboard\x07"), "")
-        self.assertEqual(screen.render(b"\x1b[?1000l"), "\x1b[?1000l")
+    def test_native_selection_and_bracketed_paste(self):
+        self.assertEqual(guest.ENV["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"], "1")
+        screen = native.Screen()
+        output = (b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h"
+                  b"\x1b]52;c;clipboard\x07\x1b[3J\x1b[03J\x1b[?2004hprompt\x1b[?2004l")
+        self.assertEqual("".join(screen.render(bytes([b])) for b in output),
+                         "\x1b[?2004hprompt\x1b[?2004l")
 
     def test_oversize(self):
         with self.assertRaises(ConnectionError):

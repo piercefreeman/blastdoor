@@ -246,6 +246,7 @@ def slot(unit):
             raise RuntimeError("VM already active. Inspect it with blastdoor status")
         state = state_path(unit)
         state.unlink(missing_ok=True)
+        state.with_suffix(".work").unlink(missing_ok=True)
         try:
             system("start", unit=unit)
             yield

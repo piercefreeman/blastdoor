@@ -6,6 +6,11 @@ import struct
 HEADER = struct.Struct("!cI")
 HELLO = b"BDCLAUDE1"
 TUNNEL = b"BDTLS1"
+ACCESS = b"BDWORK1"
+ACCESS_PORT = 4052
+MAX_CHANGES = 128
+MAX_EDIT = 2 << 20
+MAX_PATCH = 8 << 20
 TARGETS = (b"api.anthropic.com", b"platform.claude.com")
 LIMIT = 65536
 WHEEL_MAGIC = b"BDUV"
