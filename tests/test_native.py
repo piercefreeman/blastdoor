@@ -1,0 +1,167 @@
+import contextlib
+import hashlib
+import io
+import os
+from pathlib import Path
+import socket
+import ssl
+import stat
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from blastdoor import image, native, wire
+from blastdoor.host import native_guest as guest
+from blastdoor.project import Entry, excluded, load
+
+
+class Channel:
+    def __init__(self, data=b"", chunk=4096):
+        self.rx = io.BytesIO(data)
+        self.tx = bytearray()
+        self.chunk = chunk
+
+    def sendall(self, data):
+        self.tx.extend(data)
+
+    def recv(self, n):
+        return self.rx.read(min(n, self.chunk))
+
+
+def clienthello(domain):
+    outbound = ssl.MemoryBIO()
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(
+        ssl.MemoryBIO(), outbound, server_hostname=domain)
+    try:
+        client.do_handshake()
+    except ssl.SSLWantReadError:
+        return outbound.read()
+
+
+class Fixture:
+    entries = [Entry("src/readme", "oid", 3)]
+
+    def blobs(self):
+        yield b"abc"
+
+
+class NativeTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.conf = self.root / "test.yml"
+        self.conf.write_text("name: example\nsource: .\nruntime: claude-code\n")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.dummy = self.home / ".claude" / ".credentials.json"
+        self.dummy.parent.mkdir(mode=0o700)
+        self.dummy.write_bytes(b'{"fixture":"synthetic"}')
+        self.dummy.chmod(0o600)
+
+    def test_native_command_policy(self):
+        # These CLI switches directly control the guest's command picker and tool access.
+        argv = guest.COMMAND
+        self.assertNotIn("--disable-slash-commands", argv)
+        self.assertIn("--restricted", argv)
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "user")
+        self.assertTrue(excluded(".claude/commands/project.md"))
+        self.assertTrue(excluded(".claude/skills/something/SKILL.md"))
+
+    def test_profile(self):
+        self.assertEqual(load(self.conf).runtime, "claude-code")
+        for key in ("credentials: /etc/passwd", "max_requests: 1", "proxy: my.host", "token: abc"):
+            with self.conf.open("a") as f:
+                f.write(key + "\n")
+            with self.assertRaises(ValueError):
+                load(self.conf)
+        for path in (".credentials.json", ".claude/x", ".claude.json", "nested/.mcp.json"):
+            self.assertTrue(excluded(path))
+
+    def test_secret_copy_is_private_and_one_way(self):
+        data = native.login(self.home)
+        dest = self.root / "dest"
+        dest.mkdir()
+        guest.store(dest, data)
+        self.assertEqual(set(data), {0})
+        target = dest / ".claude" / ".credentials.json"
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(self.dummy.read_bytes(), target.read_bytes())
+        target.write_text("rotated")
+        self.assertNotIn(b"rotated", self.dummy.read_bytes())
+        with self.assertRaises(FileExistsError):
+            guest.store(dest, bytearray(b"next"))
+
+    def test_secret_rejects_unsafe_files(self):
+        self.dummy.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            native.login(self.home)
+        self.dummy.chmod(0o600)
+        os.link(self.dummy, self.root / "other")
+        with self.assertRaises(PermissionError):
+            native.login(self.home)
+        self.dummy.unlink()
+        self.dummy.symlink_to(self.root / "other")
+        with self.assertRaises(OSError):
+            native.login(self.home)
+
+    def test_no_secret_on_test(self):
+        peer = Channel(hashlib.sha256(b"abc").digest())
+        wire.send(peer, b"R", (image.VERSION + " (Claude Code)").encode())
+        wire.send(peer, b"X", b"\0")
+        peer.rx = io.BytesIO(peer.rx.read() + peer.tx)
+        peer.tx.clear()
+        with patch("blastdoor.vm.slot", return_value=contextlib.nullcontext()), patch(
+            "blastdoor.vm.connect", return_value=contextlib.nullcontext(peer)
+        ), patch("blastdoor.native.login") as login, patch("blastdoor.native.outbound") as net:
+            native.run(load(self.conf), Fixture(), True, lambda msg: None)
+            login.assert_not_called()
+            net.assert_not_called()
+        dest = self.root / "dest"
+        dest.mkdir()
+        conn = Channel(peer.tx, chunk=2)
+        guest.ingest(conn, dest)
+        self.assertEqual(wire.receive(conn, (b"T",)), (b"T", b""))
+        self.assertEqual((dest / "src/readme").read_bytes(), b"abc")
+        self.assertEqual(conn.tx, hashlib.sha256(b"abc").digest())
+
+    def test_no_traversal(self):
+        for name in (b"../foo", b"/abs", b"./bad", b"x//z", b"x/../../foo"):
+            with self.assertRaises(ValueError):
+                guest.ingest(Channel(struct.pack("!IHI", 1, len(name), 0) + name), self.root)
+
+    def test_clienthello_filter(self):
+        for host in ("api.anthropic.com", "platform.claude.com"):
+            hello = clienthello(host)
+            self.assertEqual(native.tls_destination(Channel(hello, 7)), (host, hello))
+        for host in ("localhost", "api.anthropic.com.example.org", "127.0.0.1", "claude.ai"):
+            with self.assertRaises(ValueError):
+                native.tls_destination(Channel(clienthello(host)))
+
+    @patch("socket.socket")
+    @patch("socket.getaddrinfo")
+    def test_private_address_denied(self, dns, sock):
+        for addr in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fd00::1"):
+            dns.return_value = [(socket.AF_INET, 1, 6, "", (addr, 443))]
+            with self.assertRaises(ConnectionError):
+                native.outbound("api.anthropic.com")
+        sock.assert_not_called()
+
+    def test_connect_filter(self):
+        guest.connect_request(Channel(b"CONNECT platform.claude.com:443 HTTP/1.1\r\n\r\n"))
+        for dest in (b"localhost:443", b"api.anthropic.com:80", b"api.anthropic.com.evil:443"):
+            with self.assertRaises(ValueError):
+                guest.connect_request(Channel(b"CONNECT " + dest + b" HTTP/1.1\r\n\r\n"))
+
+    def test_terminal_control_filter(self):
+        s = native.Screen()
+        self.assertEqual(s.render(b"\x1b[3"), "")
+        self.assertEqual(s.render(b"1mhello"), "\x1b[31mhello")
+        self.assertNotIn("\x1b", s.render(b"\x1b]52;c;payload\x07\x1b[6n"))
+
+    def test_oversize(self):
+        with self.assertRaises(ConnectionError):
+            wire.receive(Channel(wire.HEADER.pack(b"C", wire.LIMIT + 1)), (b"C",))

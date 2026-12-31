@@ -1,0 +1,70 @@
+# Publish core code only. Profiles, kit staging directories, generated images,
+# private notes and builds in the project root stay local by default.
+/*
+!/.gitignore
+!/README.md
+!/pyproject.toml
+!/uv.lock
+!/src/
+!/tests/
+
+# Runtime profiles and local configuration anywhere in the tree
+*.[yY][mM][lL]
+*.[yY][aA][mM][lL]
+.env
+.env.*
+.envrc
+*.local
+*.log
+*.bak
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Credentials, state and transcripts
+.claude/
+.claude.json
+.credentials*
+credentials*
+secrets*
+.mcp.json
+.ssh/
+.aws/
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.jsonl
+*.sqlite*
+*.db
+
+# Python, virtual environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Private generated VM inputs and binaries, including nested builds
+host-kit*/
+claude-kit*/
+vmlinux*
+*.cpio*
+*.img
+*.iso
+*.qcow2
+*.ext4
+*.tar*
+*.whl
+*.sock
+*.so
+*.o

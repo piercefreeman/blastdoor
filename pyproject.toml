@@ -1,0 +1,16 @@
+[project]
+name = "blastdoor"
+version = "0.2.1"
+requires-python = ">=3.12"
+description = "Interactive, read-only Claude sessions with a diskless Firecracker guest"
+readme = "README.md"
+
+[project.scripts]
+blastdoor = "blastdoor.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.14,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "blastdoor"

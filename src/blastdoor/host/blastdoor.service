@@ -1,0 +1,56 @@
+[Unit]
+Description=Blastdoor diskless read-only session
+AssertPathExists=/dev/kvm
+
+[Service]
+Type=exec
+UMask=0007
+RuntimeDirectory=blastdoor
+RuntimeDirectoryMode=0711
+WorkingDirectory=/var/lib/blastdoor
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+ExecStartPre=/usr/bin/findmnt -rn -M /run -t tmpfs
+ExecStartPre=/usr/bin/grep -qx 0 /sys/fs/cgroup/system.slice/%n/memory.swap.max
+ExecStartPre=/usr/bin/sha256sum --strict --check SHA256SUMS
+ExecStartPre=/usr/bin/install -d -m 2710 -o @UID@ -g @CLIENT_GID@ /run/blastdoor/bridge
+TemporaryFileSystem=/srv/jailer:rw,nosuid,dev,exec,noswap,size=32M,mode=0755
+BindReadOnlyPaths=/var/lib/blastdoor:/srv/jailer/firecracker/blastdoor/root/guest
+BindPaths=/run/blastdoor:/srv/jailer/firecracker/blastdoor/root/control
+ExecStart=/usr/local/bin/jailer --id blastdoor --exec-file /usr/local/bin/firecracker --uid @UID@ --gid @GID@ --chroot-base-dir /srv/jailer --cgroup-version 2 --resource-limit fsize=8388608 --resource-limit no-file=512 -- --enable-pci --no-api --config-file /guest/config.json
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+# Only accept host-initiated vsock connections. No outbound connect from VMM.
+SystemCallFilter=~connect
+SystemCallErrorNumber=EPERM
+PrivatePIDs=yes
+PrivateIPC=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+LockPersonality=yes
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rwm
+DeviceAllow=/dev/net/tun m
+DeviceAllow=/dev/userfaultfd m
+LimitCORE=0
+LimitNOFILE=512
+LimitFSIZE=8388608
+TasksMax=32
+MemoryMax=768M
+MemorySwapMax=0
+CPUQuota=100%
+RuntimeMaxSec=60min
+TimeoutStopSec=5s
+KillMode=control-group
+Restart=no

@@ -1,0 +1,11 @@
+{
+  "boot-source": {
+    "kernel_image_path": "/guest/vmlinux",
+    "initrd_path": "/guest/initramfs.cpio.gz",
+    "boot_args": "console=null reboot=k panic=1 quiet rdinit=/init sysctl.kernel.modules_disabled=1 init_on_alloc=1 init_on_free=1 mitigations=auto,nosmt"
+  },
+  "machine-config": {"vcpu_count": 1, "mem_size_mib": 512, "smt": false},
+  "drives": [],
+  "network-interfaces": [],
+  "vsock": {"guest_cid": 3, "uds_path": "/control/bridge/guest.sock"}
+}
