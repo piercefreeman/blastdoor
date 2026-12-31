@@ -98,10 +98,16 @@ hidden key prompt is waiting when you attach. Model authentication can still
 fail after startup. A session consumes resources and session time even when
 detached.
 
-- **Scroll and select** with your terminal’s normal gestures. In Ghostty on
-  macOS, scroll with the trackpad, drag to select, press ⌘C to copy and ⌘V
-  to paste. Ctrl+C still interrupts a command in a shell. Guests built with
-  0.10.1 or later run Claude Code inline so output goes into scrollback.
+- **Scroll and select** with your terminal’s normal gestures. Guests built
+  with 0.10.1 or later run Claude Code inline. In Rex or Ghostty on macOS,
+  scroll with the trackpad, drag to select, press ⌘C to copy and ⌘V to paste.
+  Ctrl+C still interrupts a command in a shell.
+- **Older fullscreen guests** keep the conversation inside Claude. Reattach
+  with the current CLI to route the wheel to Claude. In Rex, sessions started
+  before Blastdoor tracked fullscreen mode may scroll in half-page steps.
+  In this mode, dragging selects in tmux and copies on release if your terminal
+  allows clipboard writes. For native selection, update the stopped guest with
+  `blastdoor bootstrap` as root before your next run.
 - **Detach** with Ctrl+B followed by lowercase d. The terminal, scrollback and
   chat stay alive. If already inside tmux with its default prefix, press Ctrl+B
   twice before d to send the prefix through the outer session.

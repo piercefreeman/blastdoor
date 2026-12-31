@@ -281,8 +281,8 @@ def run(profile, snapshot, testing, report, ready=lambda: None, *, unit=SERVICE)
             originals = {} if profile.bash else None
             version = upload(sock, snapshot, packages, originals)
             configure(sock, profile, version.endswith(bootstrap.CAPABILITY))
-            with changes.enable(sock, profile, snapshot, unit, originals,
-                                version.endswith(wire.ACCESS + bootstrap.CAPABILITY)):
+            has_work = version.endswith(wire.ACCESS + bootstrap.CAPABILITY)
+            with changes.enable(sock, profile, snapshot, unit, originals, has_work):
                 if testing:
                     wire.send(sock, b"T")
                     if wire.receive(sock, (b"X", b"E")) != (b"X", b"\0"):
@@ -290,7 +290,9 @@ def run(profile, snapshot, testing, report, ready=lambda: None, *, unit=SERVICE)
                     ui.done("Verified", f"snapshot and Claude Code {VERSION}")
                     ui.note("No login or relay used.")
                 else:
-                    report(f"{profile.name} | Claude Code | {profile.model} | {profile.minutes} min")
+                    # Pre-workspace guests predate the inline renderer setting.
+                    generation = "workspace guest" if has_work else "legacy guest"
+                    report(f"{profile.name} | Claude Code | {profile.model} | {profile.minutes} min | {generation}")
                     print("Claude Code receives your session and can share project text with Anthropic.", flush=True)
                     ui.note("Ctrl-] disconnects.")
                     interactive(sock, profile.model, ready, unit)

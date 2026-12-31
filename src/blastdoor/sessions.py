@@ -19,6 +19,7 @@ from . import changes, native, ui, vm, wire
 from .project import SAFE_ENV
 
 CONFIG = Path(__file__).with_name("session.conf")
+FULLSCREEN = CONFIG.with_name("fullscreen.conf")
 TMUX = "/usr/bin/tmux"
 
 
@@ -155,12 +156,34 @@ def access(target, action):
     return 0
 
 
-def _restore_history(session, env):
+def _legacy_guest(session):
+    # Older controllers did not track alternate-screen state. A running
+    # 0.10.1 Rex session can also predate the guest upgrade.
+    try:
+        status = session.service.state.read_text()
+    except FileNotFoundError:
+        return False
+    if not status.startswith(f"{session.name} | Claude Code | "):
+        return False
+    if status.endswith(" | legacy guest"):
+        return True
+    rex = os.environ.get("TERM_PROGRAM") == "rex" or os.environ.get("TERM") == "xterm-rex"
+    return rex and status.endswith(" min") and not changes.manifest(session.service.unit).exists()
+
+
+def _restore_history(session, env, *, no_mouse=False):
     # Load the terminal overrides before tmux opens the attaching client's tty.
     # Include row zero then discard it. tmux clamps negative row numbers to
     # zero when history is empty, and will paint the visible pane itself.
-    cmd = tmux(session.service, "source-file", str(CONFIG), ";",
-               "capture-pane", "-p", "-S", "-1000", "-E", "0", "-t", f"={session.name}:")
+    pane = f"={session.name}:"
+    options = []
+    if session.service.runtime == "claude-code" and not no_mouse:
+        # One private server per VM. Load the additional bindings only when
+        # the guest owns scrollback, before the new client opens its tty.
+        condition = "1" if _legacy_guest(session) else "#{||:#{alternate_on},#{mouse_any_flag}}"
+        options = ["if-shell", "-F", "-t", pane, condition, f"source-file '{FULLSCREEN}'", ";"]
+    cmd = tmux(session.service, "source-file", str(CONFIG), ";", *options,
+               "capture-pane", "-p", "-S", "-1000", "-E", "0", "-t", pane)
     result = subprocess.run(cmd, env=env, capture_output=True, timeout=5)
     if result.returncode:
         raise RuntimeError("Could not prepare the terminal. Check blastdoor ls")
@@ -172,13 +195,13 @@ def _restore_history(session, env):
     print("\n" * (shutil.get_terminal_size().lines - 1), end="", flush=True)
 
 
-def attach(target):
+def attach(target, *, no_mouse=False):
     session = resolve(target)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise RuntimeError("Attaching requires an interactive terminal")
     env = environment()
     ui.note("Ctrl+B then d detaches.")
-    _restore_history(session, env)
+    _restore_history(session, env, no_mouse=no_mouse)
     # Direct exec gives tmux control of the terminal, including resize and signals.
     os.execve(TMUX, tmux(session.service, "attach-session", "-E", "-t", "=" + session.name), env)
 

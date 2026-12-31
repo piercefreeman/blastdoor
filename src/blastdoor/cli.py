@@ -23,7 +23,7 @@ def parser():
     attach = cmds.add_parser("attach", help="open a running terminal (Ctrl+B then d to detach)")
     attach.add_argument("session", nargs="?", help="session ID (profile name)")
     attach.add_argument("--bash", action="store_true", help="open a separate Bash shell in the same guest")
-    attach.add_argument("--no-mouse", action="store_true", help=argparse.SUPPRESS)  # Legacy, now the default.
+    attach.add_argument("--no-mouse", action="store_true", help=argparse.SUPPRESS)
     for action, help_text in (("diff", "preview text changes in the running guest"),
                               ("export", "write a Git patch to stdout")):
         command = cmds.add_parser(action, help=help_text)
@@ -158,7 +158,7 @@ def run(args, key):
     if args.action == "attach":
         if args.bash:
             return sessions.access(args.session, "bash")
-        return sessions.attach(args.session)
+        return sessions.attach(args.session, no_mouse=args.no_mouse)
     if args.action in ("diff", "export"):
         return sessions.access(args.session, args.action)
     if args.action in ("status", "stop", "doctor", "setup"):

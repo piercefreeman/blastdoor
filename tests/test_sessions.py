@@ -203,7 +203,7 @@ class Sessions(unittest.TestCase):
             _, argv, env = execute.call_args.args
             self.assertIn(str(sessions.socket_path(vm.CLAUDE)), argv)
             self.assertEqual(argv[-4:], ["attach-session", "-E", "-t", "=example"])
-            restore.assert_called_once_with(self.native, env)
+            restore.assert_called_once_with(self.native, env, no_mouse=False)
             self.assertEqual(env["TERM"], "xterm-256color")
             self.assertNotIn("ANTHROPIC_API_KEY", env)
             with patch.object(sessions, "lookup", side_effect=[self.native, None]):
@@ -226,11 +226,44 @@ class Sessions(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 sessions._restore_history(self.native, sessions.environment())
                 cmd = run.call_args.args[0]
-                self.assertEqual(cmd[cmd.index("source-file"):], [
-                    "source-file", str(sessions.CONFIG), ";",
+                self.assertIn(str(sessions.CONFIG), cmd)
+                self.assertEqual(cmd[cmd.index("capture-pane"):], [
                     "capture-pane", "-p", "-S", "-1000", "-E", "0", "-t", "=example:",
                 ])
                 self.assertEqual(out.getvalue(), expected + "\n" * 3)
+
+    def test_scrolling_for_running_rex_guest_and_fresh_sessions(self):
+        self.enterContext(patch("os.access", return_value=True))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.dict(os.environ, TERM_PROGRAM="rex", TERM="xterm-256color"))
+        run = self.enterContext(patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"", b"")))
+        def condition(session, **kwargs):
+            sessions._restore_history(session, sessions.environment(), **kwargs)
+            cmd = run.call_args.args[0]
+            if "if-shell" not in cmd:
+                return None
+            index = cmd.index("if-shell")
+            self.assertEqual(cmd[index+1:index+4], ["-F", "-t", f"={session.name}:"])
+            self.assertIn(str(sessions.FULLSCREEN), cmd[index+5])
+            return cmd[index+4]
+
+        auto = "#{||:#{alternate_on},#{mouse_any_flag}}"
+        current = "example | Claude Code | claude-example | 600 min"
+        self.assertEqual(condition(self.native), auto)
+        vm.CLAUDE.state.write_text(current)
+        self.assertEqual(condition(self.native), "1")
+        self.assertIsNone(condition(self.native, no_mouse=True))
+        self.assertIsNone(condition(self.reader))
+        with patch.dict(os.environ, TERM_PROGRAM="ghostty"):
+            self.assertEqual(condition(self.native), auto)
+        sessions.changes.manifest(vm.CLAUDE.unit).touch()
+        self.assertEqual(condition(self.native), auto)
+        sessions.changes.manifest(vm.CLAUDE.unit).unlink()
+        vm.CLAUDE.state.write_text(current + " | workspace guest")
+        self.assertEqual(condition(self.native), auto)
+        vm.CLAUDE.state.write_text(current + " | legacy guest")
+        self.assertEqual(condition(self.native), "1")
+        self.assertEqual(condition(replace(self.native, name="other")), auto)
 
     def test_conflicting_start(self):
         with patch.object(sessions, "lookup", return_value=replace(self.native, name="test")):
@@ -332,22 +365,18 @@ raise SystemExit(worker.main())
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertIn(b"DETACHED", os.read(master, 4096))
 
-    def test_tmux_reattach_when_available(self):
+    def start_tmux(self, service, app):
         if not os.access(sessions.TMUX, os.X_OK):
             self.skipTest("tmux not installed")
-        # Simulate output while detached and a legacy controller that still requests mouse input.
-        app = ("import os, tty; tty.setraw(0); "
-               "os.write(1, b'old line\\r\\n' * 40 + b'\\x1b[?1002h\\x1b[?1006h\\x1b[?2004hready'); "
-               "os.read(0, 1)")
-        cmd = sessions.tmux(vm.READER, "new-session", "-d", "-s", "test", "-x", "80", "-y", "24",
+        cmd = sessions.tmux(service, "new-session", "-d", "-s", "test", "-x", "80", "-y", "24",
                             sys.executable, "-I", "-c", app, start=True)
         result = subprocess.run(cmd, env=sessions.environment(), capture_output=True, text=True, timeout=5)
         if result.returncode and "Operation not permitted" in result.stderr:
             self.skipTest("sandbox blocks tmux Unix sockets")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(subprocess.run, sessions.tmux(vm.READER, "kill-server"), capture_output=True)
+        self.addCleanup(subprocess.run, sessions.tmux(service, "kill-server"), capture_output=True)
         def tmux_output(*args):
-            return subprocess.check_output(sessions.tmux(vm.READER, *args),
+            return subprocess.check_output(sessions.tmux(service, *args),
                                            env=sessions.environment(), text=True, timeout=5)
         self.assertEqual(tmux_output("show-options", "-gv", "mouse").strip(), "off")
         tmux_output("list-keys", "-T", "copy-mode", "PageDown")
@@ -356,22 +385,38 @@ raise SystemExit(worker.main())
                 break
             time.sleep(.05)
         self.assertEqual(sessions.resolve(None).name, "test")
+        return tmux_output
+
+    def attached_client(self, env):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        termios.tcsetwinsize(slave, (24, 80))
+        script = ("from blastdoor import sessions, vm; from pathlib import Path; import sys; "
+                  "vm.SYSTEM = vm.RUNTIME = Path(sys.argv[1]); sessions.attach('test')")
+        proc = subprocess.Popen([sys.executable, "-I", "-c", script, str(self.root)],
+                                stdin=slave, stdout=slave, stderr=slave, env=sessions.environment() | env)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc, master
+
+    def read_until(self, master, expected):
+        data = b""
+        deadline = time.monotonic() + 4
+        while expected not in data and time.monotonic() < deadline and select.select([master], [], [], 3)[0]:
+            data += os.read(master, 8192)
+        self.assertIn(expected, data)
+        return data
+
+    def test_tmux_reattach_when_available(self):
+        # Even a reader requesting mouse input must leave native selection alone.
+        app = ("import os, tty; tty.setraw(0); "
+               "os.write(1, b'old line\\r\\n' * 40 + b'\\x1b[?1002h\\x1b[?1006h\\x1b[?2004hready'); "
+               "os.read(0, 1)")
+        self.start_tmux(vm.READER, app)
         for _ in range(2):
-            master, slave = pty.openpty()
-            self.addCleanup(os.close, master)
-            self.addCleanup(os.close, slave)
-            termios.tcsetwinsize(slave, (24, 80))
-            env = sessions.environment() | {"TERM": "xterm-ghostty"}
-            script = ("from blastdoor import sessions, vm; from pathlib import Path; import sys; "
-                      "vm.SYSTEM = vm.RUNTIME = Path(sys.argv[1]); sessions.attach('test')")
-            proc = subprocess.Popen([sys.executable, "-I", "-c", script, str(self.root)],
-                                    stdin=slave, stdout=slave, stderr=slave, env=env)
-            self.addCleanup(proc.wait)
-            self.addCleanup(proc.kill)
-            data = b""
-            while b"ready" not in data and select.select([master], [], [], 3)[0]:
-                data += os.read(master, 8192)
-            self.assertIn(b"ready", data)
+            proc, master = self.attached_client({"TERM": "xterm-ghostty"})
+            data = self.read_until(master, b"ready")
             self.assertIn(b"old line", data.split(b"\x1b[H")[0])
             self.assertIn(b"\x1b[?2004h", data)
             self.assertNotRegex(data, rb"\x1b\[\?(?:47|1047|1049|100[0236])h")
@@ -379,3 +424,30 @@ raise SystemExit(worker.main())
             os.write(master, b"\x02d")
             self.assertEqual(proc.wait(timeout=4), 0)
             self.assertFalse(sessions.resolve(None).attached)
+
+    def test_rex_wheel_events_when_available(self):
+        # Begin like a 0.10.1 controller that dropped the alternate screen.
+        # Then enter a tracked fullscreen pane and repeat the same gestures.
+        vm.CLAUDE.state.write_text("test | Claude Code | claude-example | 600 min")
+        app = r"""import os, tty
+tty.setraw(0)
+os.write(1, b'ready')
+for index, expected in enumerate((b'\x1b[5~', b'\x1b[6~', b'\x1b[<64;1;1M', b'\x1b[<65;1;1M')):
+    got = b''
+    while len(got) < len(expected):
+        got += os.read(0, len(expected)-len(got))
+    assert got == expected, got
+    os.write(1, b'\r\nwheel' + str(index).encode())
+    if index == 1:
+        os.write(1, b'\x1b[?1049hfullscreen')
+os.read(0, 1)
+"""
+        tmux_output = self.start_tmux(vm.CLAUDE, app)
+        proc, master = self.attached_client({"TERM_PROGRAM": "rex", "TERM": "xterm-256color"})
+        self.read_until(master, b"ready")
+        self.assertEqual(tmux_output("show-options", "-gv", "mouse").strip(), "on")
+        for index, code in enumerate((64, 65, 64, 65)):
+            os.write(master, f"\x1b[<{code};10;5M".encode())
+            self.read_until(master, b"fullscreen" if index == 1 else f"wheel{index}".encode())
+        os.write(master, b"\x02d")
+        self.assertEqual(proc.wait(timeout=4), 0)
