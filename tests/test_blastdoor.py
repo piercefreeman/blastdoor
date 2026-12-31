@@ -69,9 +69,22 @@ class Blastdoor(unittest.TestCase):
         self.path.write_text("name: demo\nsource: repo\nscope: src  # narrow\n")
         self.assertEqual([x.path for x in Snapshot(load(self.path)).entries], ["src/binary", "src/readme"])
 
+    def test_session_duration(self):
+        for runtime in ("reader", "claude-code"):
+            base = f"name: demo\nsource: repo\nruntime: {runtime}\n"
+            self.path.write_text(base)
+            self.assertEqual(load(self.path).minutes, 30)
+            for minutes in (1, 60, 61, 480, 1440):
+                self.path.write_text(base + f"minutes: {minutes}\n")
+                self.assertEqual(load(self.path).minutes, minutes)
+            for invalid in ("0", "-1", "0.5", "unlimited", "999999999"):
+                self.path.write_text(base + f"minutes: {invalid}\n")
+                with self.assertRaises(ValueError):
+                    load(self.path)
+
     def test_unsafe_config(self):
         original = self.path.read_text()
-        for suffix in ("minutes: 900", "network: on", "name: other", "scope: ../private",
+        for suffix in ("minutes: 0", "network: on", "name: other", "scope: ../private",
                        "model: https://evil.invalid", "source: !include /etc/passwd", "key: token"):
             self.path.write_text(original + suffix)
             with self.assertRaises(ValueError, msg=suffix):

@@ -1,6 +1,6 @@
 [project]
 name = "blastdoor"
-version = "0.2.1"
+version = "0.9.0"
 requires-python = ">=3.12"
 description = "Interactive, read-only Claude sessions with a diskless Firecracker guest"
 readme = "README.md"

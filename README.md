@@ -17,6 +17,165 @@ Create a local YAML file using one of the examples below. They assume the reposi
 you want to inspect is in a sibling directory named `example-project`.
 The two service kits are installed independently.
 
+Blastdoor uses color in interactive terminals. Set \`NO_COLOR=1\` to disable it.
+Redirected output and \`TERM=dumb\` stay plain. Run \`blastdoor --help\` for
+commands or \`blastdoor run --help\` for the options on an individual command.
+
+## Install and update the host service
+
+`blastdoor bootstrap` installs Claude Code by default. Select `--reader`
+for the reader or `--slot 2` for a second service. This command updates the
+host service. The YAML `bootstrap` script runs later, inside individual VMs.
+
+**First install with separate login and root shells**
+
+1. As the regular user, install the reviewed package with uv. The installer
+   expects `~/.local/bin/blastdoor`. Run `blastdoor bootstrap` to generate
+   `~/.local/share/blastdoor/admin.py` and print its one-time installation line.
+2. Review the helper and its digest, then run that line in a root Bash shell.
+   It copies and verifies the file before installing the root command at
+   `/usr/local/sbin/blastdoor`. It grants no additional sudo or polkit rights.
+3. End any session using the target service. Run the following in that root
+   shell for the initial installation and subsequent guest updates.
+
+```sh
+blastdoor bootstrap
+```
+
+The command builds from the regular user's currently installed Blastdoor
+package. To pick up new source changes, first run `uv tool install --force .`
+as that user in a trusted, updated checkout. Bootstrap does not fetch GitHub
+releases. Changes to the administrator helper, kernel pin, approved host
+templates or login account require repeating the one-time verification.
+The root command refuses to update an active service and leaves the VM stopped.
+
+**With existing sudo access**, run `blastdoor bootstrap --sudo` as the
+regular user to install or refresh the helper and service in one command.
+Review the package before using this option. To check a build without
+root access or persistent changes, run `blastdoor bootstrap --check`.
+
+**Trust boundary.** The standalone root helper uses isolated system Python.
+It starts the builder under the selected login UID and primary GID with an
+empty supplementary group list and a minimal environment. The builder
+supplies an opaque guest image and the expected kit digest through a pipe.
+The administrator trusts this user to supply guest code. The digest checks
+transfer integrity and agreement with the approved templates. It does not
+authenticate the guest's provenance. Only the root-owned helper supplies the
+host installer, unit, configuration and kernel pin. The helper reconstructs
+and checks the five-file kit in a private staging directory and removes the
+directory after the installation attempt. No profile or login is needed.
+The underlying installer creates an exact-unit start/stop grant for each slot.
+
+## Run, detach and resume
+
+Background sessions require tmux at `/usr/bin/tmux` on the host. Each uses
+a private tmux server in the login user's runtime directory and a dedicated
+controller terminal. No tmux configuration or plugins from your home directory
+are loaded. No guest image change is needed for this feature.
+
+The YAML `name` is your session ID. For a profile named `example-project`,
+run the following commands after installing the corresponding service.
+
+```sh
+blastdoor run native.yml
+blastdoor ls
+blastdoor attach example-project
+```
+
+`run` returns once the controller has initialized the VM and prints an attach
+command. During startup, `run`, `run --foreground` and `test` stream dependency
+progress to the invoking terminal. Each wheel appears as its download or cache
+check finishes. The launcher then reports transfer, offline installation
+and bootstrap completion. Background sessions use a private pipe for these
+events. Bash output and session text stay out of the progress stream.
+
+Guests built with 0.9.0 or later also report the intermediate uv stages.
+Older guests with wheel support still report the start and final result.
+To update a stopped guest, run `blastdoor bootstrap` in the root shell.
+
+If you use reader mode without an API key in the environment, the
+hidden key prompt is waiting when you attach. Model authentication can still
+fail after startup. A session consumes resources and session time even when
+detached.
+
+- **Scroll** with the trackpad or mouse wheel. Attached sessions send wheel
+  events to fullscreen applications requesting mouse input. Otherwise, wheel
+  up opens tmux history. Scroll back to the bottom or press Escape or q to
+  return to the live view. Ctrl+B followed by Page Up also opens history.
+  If another tmux server is intercepting the wheel, attach from a plain
+  terminal. Reattaching reloads the private bindings.
+- **Detach** with Ctrl+B followed by lowercase d. The terminal, scrollback and
+  chat stay alive. If already inside tmux with its default prefix, press Ctrl+B
+  twice before d to send the prefix through the outer session.
+- **Resume** with `blastdoor attach` when there is one background session.
+  With multiple sessions use the ID shown by `blastdoor ls`. The runtime
+  (`reader` or `claude-code`) is listed separately.
+- **Monitor** with `blastdoor status example-project --watch`.
+- **Stop** with `blastdoor stop example-project`.
+- **Foreground** sessions use `blastdoor run native.yml --foreground` (or
+  `-f`). They use the original service for that runtime and cannot be reattached.
+- **Local reader** mode uses `blastdoor run reader.yml --local`, then
+  `blastdoor attach example-project` for the reader profile below.
+
+Names must be unique across running background sessions, even across runtimes.
+Give the two example profiles different names if you plan to run them together.
+Existing tmux sessions keep working. The old shortcuts `reader` and `claude`
+work when no name matches and exactly one session uses that runtime.
+
+Processes under the same login account can access a detached terminal. Treat
+it as sensitive. Detaching doesn't extend the time limit, and reboot or login
+session cleanup can terminate the controller.
+
+## Run multiple sessions of the same runtime
+
+Each installed service (slot) runs one VM at a time. The original services
+provide one reader and one Claude Code slot. Background launches automatically
+choose a free installed slot for the requested runtime. Each slot has its own
+VMM account, systemd unit, start/stop grant, socket, locks and memory limit.
+Budget for the combined memory and CPU usage of all active slots.
+
+To add capacity, provision another service once. Slot numbers range from 1
+(the original service) to 99. From the root shell run
+`blastdoor bootstrap --slot 2` for a second Claude Code service or
+`blastdoor bootstrap --reader --slot 2` for a second reader.
+
+Check an additional Claude Code service without logging in or starting a relay.
+
+```sh
+blastdoor doctor --claude --slot 2
+blastdoor test native.yml --slot 2
+```
+
+Use the same `run`, `attach`, `status` and `stop` commands with each session's
+ID. For service diagnostics or recovery without a controller, use
+`blastdoor status --claude --slot 2` or `blastdoor stop --claude --slot 2`.
+Omitting `--slot` in service commands selects slot 1. Omitting `--claude`
+selects the reader. Service selection stays out of YAML.
+
+## Session lifetime
+
+Both runtimes use the profile's `minutes` value. Set a positive whole number,
+such as `minutes: 240` for four hours. The default is 30 minutes. The countdown
+starts after snapshot upload and continues while detached. Changing a profile
+only affects new sessions.
+
+The controller stops its service when time expires. Neither service template
+sets a separate wall-clock deadline. CPU, memory, task and shutdown limits
+still apply. A hung controller could keep a VM alive. Use `blastdoor stop SESSION_ID`
+to stop a background session manually.
+
+On hosts with the original one-hour systemd limit, apply a persistent override
+as root for each already installed unit. No guest rebuild is required.
+
+```sh
+for unit in blastdoor.service blastdoor-claude.service; do
+  [ -f "/etc/systemd/system/$unit" ] || continue
+  printf '[Service]\nRuntimeMaxSec=infinity\n' |
+    systemctl edit --stdin --drop-in=90-blastdoor-runtime.conf "$unit"
+  systemctl show "$unit" -p RuntimeMaxUSec
+done
+```
+
 ## Native Claude Code mode
 
 Save this profile as `native.yml` and choose a model your account can access.
@@ -29,6 +188,113 @@ runtime: claude-code
 model: claude-mythos-5-2
 minutes: 30
 ```
+
+### Bootstrap and Bash
+
+Write a Bash script directly in the Claude Code profile. Both settings are
+optional. The script runs before the session, even if Bash access for Claude
+is disabled.
+
+```yaml
+bash: true
+bootstrap: |
+  uv pip install pytest httpx
+  python -c 'import pytest, httpx'
+  scratch=/tmp/checks
+  mkdir -p "$scratch"
+  cd "$scratch"
+  python --version > python-version.txt
+```
+
+The first line in this example uses locked packages as described below.
+Skip that line when you only need the bundled tools. The image provides
+`uv`, `python` and `python3` (the same interpreter), Bash, rg and common
+BusyBox commands. Script profiles also enable offline pip, curl and jq.
+
+The default model tools are Read, Glob and Grep. `bash: true` explicitly
+adds Bash in [restricted mode](https://code.claude.com/docs/en/cli-reference)
+with [manual permissions](https://code.claude.com/docs/en/permission-modes).
+Claude Code may run some commands without a prompt. You can also use `!`
+yourself in the Claude terminal. Commands execute as the guest user. They can
+read the copied Claude login, run repository code, write to disposable storage
+and use the same relay as Claude. Review projects and commands accordingly.
+
+Use a literal block (`|` or `|-`) and indent the whole script. The profile
+limit is 8 KiB. After any initial offline install, the script runs in one
+unprivileged Bash process with `-euo pipefail` and a 30-second budget.
+The starting directory is the read-only snapshot at `/workspace`. Variables
+and directory changes carry across lines within that shell. Claude starts
+in `/workspace` with a fresh environment. Files in `/tmp` and `$HOME` survive
+for the session. Both writable directories have `noexec` set. To install
+a reviewed pure Python wheel from the snapshot, use a command such as
+`python -m pip install --no-deps ./wheels/example_pkg-1.0-py3-none-any.whl`.
+
+`blastdoor plan` summarizes the script without executing it. Both `test` and
+`run` execute it inside the VM before the relay opens or the host reads the
+Claude login. On failure the VM shuts down and the controller reports the
+step number without forwarding command output. Use trusted scripts and
+packages, since their changes can affect the later authenticated session.
+There is no Docker daemon, apt repository or general internet access inside
+the VM. Existing profiles with a list of typed steps remain supported.
+
+After upgrading from an older guest, run `blastdoor bootstrap` once in the
+root shell for each Claude Code service. Script edits take effect on the
+next launch without rebuilding the image.
+
+Inside Claude, run `! blastdoor-check` to check tools, a read-only workspace,
+loopback-only interfaces and an HTTP 403 from the local proxy for a reserved
+test destination. This check does not contact external sites or prove isolation
+against every possible route.
+
+### Locked Python dependencies
+
+To install locked dependencies offline, start the block with a standalone
+`uv pip install` command. Give literal package names or exact `name==version`
+pins. The following script installs three packages and their dependencies.
+
+```yaml
+bootstrap: |
+  uv pip install pytest pytest-asyncio httpx
+  python -c 'import pytest, pytest_asyncio, httpx'
+```
+
+Blastdoor recognizes just that first command, skipping blanks and comments.
+It stages the matching wheels and runs the install with fixed offline flags
+inside the VM. Put the package names on one line or use a backslash to
+continue the line. Later commands and commands with flags, shell expansions
+or other shell syntax go directly to Bash with no package fetching.
+
+`blastdoor plan` selects compatible wheels from the committed root `uv.lock`
+without downloading packages. This requires Ubuntu system Python 3.14 with
+`python3-packaging`. The guest image builder uses `/usr/local/bin/uv`.
+The first `test` or `run` for this profile needs **host** access to
+`files.pythonhosted.org`. The host verifies wheel sizes and SHA-256 hashes
+against the lockfile and caches them under `~/.cache/blastdoor/wheels`.
+The registry can see the requested package artifacts. Use only reviewed
+lockfiles. Source distributions, local dependencies, private indexes and
+lockfiles with multiple versions of the same package are unsupported.
+
+Blastdoor sends wheels over vsock and checks the received hashes. The guest
+uses `uv pip install` offline with no builds or dependency resolution. It
+installs as an unprivileged user into a separate 512 MiB tmpfs, then seals
+that mount read-only before enabling native extension loading. The limits are
+128 wheels, 64 MiB each and 192 MiB total compressed. The guest has 384 MiB
+of scratch space in `/tmp`. Use `python -m pytest` in this environment.
+No compiler or package registry is needed in the guest.
+
+For a mixed Python/Rust project, include the editable project's exact pin
+in the initial install, e.g. `uv pip install example==1.2.3 pytest`. The host
+compares the committed `src`, `crates`, `Cargo.toml` and `Cargo.lock` trees with
+the local `v1.2.3` tag before selecting its published native wheel. A release
+like `1.2.0.dev3` can also use a shortened tag such as `v1.2.dev3`. The
+release metadata and wheel hash come from `pypi.org` on first use.
+This trusts the published binary and does not prove its build provenance.
+The guest keeps the matching extension in the package directory and
+links its Python sources and resources from the read-only snapshot.
+This mode requires a matching Linux wheel and a same-named package
+directory and extension. It does not run a project build on the host.
+
+### Login and installation
 
 The native runtime uses the regular login user's [Claude Code login
 file](https://code.claude.com/docs/en/authentication) from the fixed path
@@ -44,35 +310,15 @@ A subscription does not by itself grant Mythos access.
 
 **Build and installation.** The native guest builder uses the local Linux
 Claude Code 2.1.358 executable pinned by hash and Ubuntu 26.04 system runtime
-files including Python 3.14. The CLI binary is for this local install. Keep
-the kit private. Do not redistribute it. To build as the regular user,
-run `blastdoor setup --claude` in a trusted environment.
-The builder prints a digest of the five-file manifest in the order shown
-below. Verify the reference digest independently before invoking the installer.
-Review the unit and installer from the root-owned stage. Use the actual path
-to your kit. Keep administrator commands out of project-controlled files.
-
-```bash
-# In an existing root shell, replace EXPECTED_DIGEST with your reviewed digest
-(
-  set -euo pipefail
-  kit=/absolute/path/to/claude-kit
-  account=YOUR_LOGIN
-  cd "$(mktemp -d /root/blastdoor-claude.XXXXXXXX)"
-  files=(install.sh blastdoor-claude.service config.json initramfs.cpio.gz SHA256SUMS)
-  for f in "${files[@]}"; do
-    install -m 0600 "$kit/$f" .
-  done
-  hash=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
-  [[ "$hash" == EXPECTED_DIGEST ]] || { echo 'Digest mismatch'; exit 1; }
-  bash install.sh "$account"
-)
-```
+files including Python 3.14, the system pip wheel (python3-pip-whl), BusyBox,
+curl and jq. Keep the kit private. Use the [host installation steps](#install-and-update-the-host-service)
+above. For a build-only copy to review, run `blastdoor setup --claude` as
+the regular user. The builder prints the five-file kit digest.
 
 The installer creates fc-blastdoor-claude, /var/lib/blastdoor-claude and a
 start/stop grant for blastdoor-claude.service. No service starts at install.
 Run the following from the regular user terminal. Test verifies the snapshot,
-read-only mount, PTY availability and CLI version with no login or relay.
+read-only mount, PTY availability, CLI version, requested bootstrap and tool checks with no login or relay.
 
 ```bash
 blastdoor doctor --claude
@@ -81,9 +327,8 @@ blastdoor test native.yml && blastdoor run native.yml
 
 Use `/model` to choose a model or Shift+Tab to cycle available permission modes.
 Built-in slash commands are enabled. Project `.claude` directories stay excluded.
-Disconnect with Ctrl-]. In another terminal run `blastdoor status --claude --watch`
-or `blastdoor stop --claude`. The two modes share one CLI session lock.
-The clock limit is enforced by the client with a separate 60-minute service cap.
+Ctrl-] ends the native VM session. To monitor the example session, run
+`blastdoor status example-project --watch`.
 Token and request limits from the reader are unavailable in native mode.
 
 **Boundary.** The native service gives the guest 2 vCPUs and 4 GiB RAM. It has
@@ -95,35 +340,34 @@ The relay cannot police encrypted requests or guarantee confidentiality against
 a compromised guest. Separate SSO, updater and plugin endpoints are blocked.
 The credential remains usable inside the guest. The host does not forward
 environment tokens, tool outputs or credentials into the reader API client.
-Claude Code is launched in [restricted mode](https://code.claude.com/docs/en/cli-reference)
-with Read, Glob and Grep, no project MCP servers and no command tools. It can
+Claude Code starts in restricted mode with project MCP servers disabled.
+Shell access for the model requires `bash: true`. It can
 send scoped file contents to Anthropic without a manual attachment. Review the
 scope and sharing permissions first. The user terminal and host controller are
 trusted. The guest and controller are not a general-purpose interactive SSH shell.
 
 ## Default reader mode
 
-Use a regular terminal on the Ubuntu KVM host as the local login user. The package
-has no third-party Python runtime dependencies. With Python 3.12+ and uv 0.14, run
-these commands after creating `reader.yml` as shown under Reader profiles.
+The package has no third-party Python runtime dependencies. On the KVM host, run
+`blastdoor bootstrap --reader` from the configured root shell. After creating
+`reader.yml` as shown under Reader profiles, run these as your regular user.
 
 ```sh
 blastdoor plan reader.yml
-blastdoor setup --install
 blastdoor test reader.yml
 blastdoor run reader.yml
 ```
 
 If ~/.local/bin is outside PATH, use `uv run --offline blastdoor` in this directory.
 `--offline` affects uv package resolution. Online chat still contacts Anthropic.
-The CLI prompts for a hidden API key unless ANTHROPIC_API_KEY is already set.
+The reader terminal prompts for a hidden API key unless ANTHROPIC_API_KEY is already set.
 Use a dedicated workspace key with an independent spend cap and access to the
 [configured model](https://platform.claude.com/docs/en/models/mythos-5-2/overview).
 Blastdoor uses the [Messages API](https://platform.claude.com/docs/en/api/migration-2026-10-21).
 There is no automatic model fallback or Claude Code login reuse.
 
-**Review the package before installing the service.** Only `setup --install`
-uses sudo. It builds a static guest, stages administrator-owned copies, checks
+**Review the package before installing the service.** The original reader
+command `blastdoor setup --install` is also available to sudo users. It builds a static guest, stages administrator-owned copies, checks
 hashes and runs the supplied host installer. It creates one dedicated fc-blastdoor
 account, /var/lib/blastdoor, a blastdoor.service unit and a polkit rule allowing the
 installing login user to start and stop only this unit. It leaves the VM stopped.
@@ -154,16 +398,17 @@ max_requests: 12
 max_tokens: 4096
 ```
 
-Only name and source are required. Blastdoor accepts a restricted flat YAML subset
+Only name and source are required. Reader profiles accept a restricted flat YAML subset
 with unquoted, space-free scalars and comments. Duplicate keys, unknown settings,
 anchors, sequences, tags, shell expressions and interpolation are rejected.
+Only Claude Code profiles accept `bash` and `bootstrap`.
 Choose a trusted local Git checkout. Relative paths resolve beside the YAML.
 Scope defaults to the whole commit (.) and may select one directory or file.
 The default limits are 30 minutes, 20 attempts and 4096 output tokens per
-response. Maximums are 60 minutes, 100 attempts and 16384 tokens. Attempts
+response. The reader allows up to 100 attempts and 16384 tokens per response. Attempts
 include errors. Token counters use API response usage. They are not a dollar cap.
-The guest configuration is fixed. YAML cannot add network, shares, credentials
-or executable hooks.
+The reader guest configuration is fixed. YAML cannot add network, shares,
+credentials or executable hooks to the reader.
 
 `blastdoor plan reader.yml --files` shows eligible paths. Blastdoor reads regular
 blobs from local HEAD, skipping symlinks, submodules and common secret filenames.
@@ -196,11 +441,11 @@ What does this project do? Which parts of the README support your answer?
   controls escaped. It cannot execute commands or request arbitrary files.
 - `blastdoor run reader.yml --local` opens a local browser without API calls.
   `blastdoor test reader.yml` checks every file through the real VM, then stops.
-- In another terminal, use `blastdoor status --watch` for systemd state, CPU time,
+- In another terminal, use `blastdoor status example-project --watch` for systemd state, CPU time,
   memory, tasks and recent session counters. Counters refresh between prompts.
-  `blastdoor stop` stops the slot. It cannot cancel an already submitted API call.
-- One login account and one live VM per host. /exit, EOF, interrupts and
-  connection failures trigger cleanup. A hard systemd lifetime limit also applies.
+  `blastdoor stop example-project` stops that session. It cannot cancel an already submitted API call.
+- /exit, EOF, interrupts and
+  connection failures trigger cleanup.
   Check `blastdoor doctor` and `sudo journalctl -u blastdoor.service -n 40 --no-pager`
   for failures. Do not run an unjailed fallback.
 
@@ -233,5 +478,4 @@ uv build --offline
 ```
 
 Tests compile the guest reader with pipe transport and exercise its seccomp and
-protocol. They use a fixture Git repository and mock the API. They do not prove
-a live Firecracker boot, host isolation or account access.
+protocol. They use a fixture Git repository and mock the API. A tmux test attaches and detaches twice when local Unix sockets are available. Tests do not prove a live Firecracker boot, host isolation or account access.

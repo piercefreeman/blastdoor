@@ -5,6 +5,8 @@ import ssl
 import sys
 import time
 
+from .ui import display, error, paint
+
 MAX_ATTACHMENT = 128 * 1024
 MAX_BODY = 512 * 1024
 MAX_REPLY = 2 << 20
@@ -16,11 +18,6 @@ HELP = """  /files [substring]   list matching paths and file numbers locally
   /status              session time, requests and tokens
   /exit                disconnect and stop the VM
 Type a message to send it. No automatic tools. Attached text stays in chat until /clear."""
-
-
-def display(text):
-    # Do not let files or responses emit terminal controls or bidi overrides.
-    return "".join(c if c.isprintable() or c in "\n\t" else f"\\u{ord(c):04x}" for c in text)
 
 
 def request(key, body):
@@ -140,12 +137,13 @@ class Chat:
         return reply + ("\n[Output limit reached]" if reason == "max_tokens" else "")
 
     def loop(self, report):
-        print(self.stats())
+        print(paint(self.stats(), "dim"))
         print(HELP)
         while True:
             report(self.stats())
             try:
-                print(f"{self.profile.name} [+{len(self.pending)}]> ", end="", flush=True)
+                print(paint(self.profile.name, "bold"), paint(f"[+{len(self.pending)}]> ", "command"),
+                      end="", flush=True)
                 self.reader.wait_input(sys.stdin)
                 line = input().strip()
             except EOFError:
@@ -158,6 +156,6 @@ class Chat:
                 answer = self.local(line) if line.startswith("/") else self.send(line)
                 print(display(answer))
                 if not line.startswith("/"):
-                    print(self.stats())
+                    print(paint(self.stats(), "dim"))
             except ValueError as e:
-                print(display(str(e)))
+                error(display(str(e)))

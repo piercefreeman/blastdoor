@@ -9,9 +9,9 @@ import stat
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from blastdoor import image, native, wire
+from blastdoor import image, native, vm, wire
 from blastdoor.host import native_guest as guest
 from blastdoor.project import Entry, excluded, load
 
@@ -128,6 +128,38 @@ class NativeTests(unittest.TestCase):
         self.assertEqual((dest / "src/readme").read_bytes(), b"abc")
         self.assertEqual(conn.tx, hashlib.sha256(b"abc").digest())
 
+    def test_second_service_routes_control_and_relay_together(self):
+        unit = vm.Service("claude-code", 2).unit
+        control = Channel()
+        wire.send(control, b"N")
+        wire.send(control, b"X", b"\0")
+        control.rx = io.BytesIO(control.tx)
+        control.tx.clear()
+        with contextlib.ExitStack() as stack:
+            def mock(name, **kwargs):
+                return stack.enter_context(patch("blastdoor.native." + name, **kwargs))
+
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            mock("sys.stdin.isatty", return_value=True)
+            mock("sys.stdout.isatty", return_value=True)
+            mock("termios.tcgetattr")
+            mock("termios.tcsetattr")
+            mock("tty.setraw")
+            mock("dimensions", return_value=b"\0" * 4)
+            mock("login", return_value=bytearray(b"dummy"))
+            mock("select.select", return_value=([control], [], []))
+            mock("upload")
+            lock = mock("vm.slot", return_value=contextlib.nullcontext())
+            connect = mock("vm.connect", side_effect=[contextlib.nullcontext(control), ConnectionError()])
+            thread = mock("threading.Thread")
+            native.run(load(self.conf), Fixture(), False, lambda msg: None, unit=unit)
+            lock.assert_called_once_with(unit)
+            # Run the requested relay synchronously and stop before any network access.
+            kwargs = thread.call_args.kwargs
+            kwargs["target"](*kwargs["args"])
+            self.assertEqual(connect.call_args_list,
+                             [call(unit, 4050, wire.HELLO), call(unit, 4051, wire.TUNNEL)])
+
     def test_no_traversal(self):
         for name in (b"../foo", b"/abs", b"./bad", b"x//z", b"x/../../foo"):
             with self.assertRaises(ValueError):
@@ -160,7 +192,45 @@ class NativeTests(unittest.TestCase):
         s = native.Screen()
         self.assertEqual(s.render(b"\x1b[3"), "")
         self.assertEqual(s.render(b"1mhello"), "\x1b[31mhello")
-        self.assertNotIn("\x1b", s.render(b"\x1b]52;c;payload\x07\x1b[6n"))
+        self.assertEqual(s.render(b"\x1b]52;c;payload\x07\x1b[6n"), "")
+
+    def test_title_never_overwrites_the_prompt(self):
+        prefix = "❯ \x1b[2m"
+        suggestion = "Check the routes\x1b[0m"
+        for end in ("\x07", "\x1b\\"):
+            data = (prefix + "\x1b]0;◐ Example project access confirmation" + end + suggestion).encode()
+            for split in range(len(data) + 1):
+                with self.subTest(end=end, split=split):
+                    screen = native.Screen()
+                    result = screen.render(data[:split]) + screen.render(data[split:])
+                    self.assertEqual(result, prefix + suggestion)
+
+    def test_control_strings_are_discarded_across_frames(self):
+        for start in (b"\x1b]", b"\x1bP", b"\x1b_", b"\x1b^", b"\x1bX", b"\x1bk",
+                      b"\xc2\x9d", b"\x9d"):
+            with self.subTest(start=start):
+                screen = native.Screen()
+                self.assertEqual(screen.render(b"before" + start), "before")
+                self.assertEqual(screen.render(b"x" * 65536 + b"\x1b[2Jhidden\x1b"), "")
+                self.assertEqual(screen.render(b"\\after"), "after")
+        screen = native.Screen()
+        link = b"\x1b]8;;https://example.invalid\x1b\\label\x1b]8;;\x1b\\"
+        self.assertEqual("".join(screen.render(bytes([b])) for b in link), "label")
+
+    def test_control_cancellation_and_real_text(self):
+        screen = native.Screen()
+        self.assertEqual(screen.render(b"\x1b]2;title\xc2\x9c0;real text"), "0;real text")
+        self.assertEqual(screen.render(b"\x1b]2;title\x18next\x1bPdata\x1adone"), "nextdone")
+        self.assertEqual(screen.render(b"\x1b[?25l\x1b[2K\r\x1b[?25h"), "\x1b[?25l\x1b[2K\r\x1b[?25h")
+        self.assertEqual(screen.render(b"\x1b[" + b"1" * 300 + b"mvisible"), "visible")
+
+    def test_mouse_modes_only_in_private_terminal(self):
+        enable = b"\x1b[?1000h\x1b[?1006h"
+        self.assertEqual(native.Screen().render(enable), "")
+        screen = native.Screen(mouse=True)
+        self.assertEqual(screen.render(enable[:5]) + screen.render(enable[5:]), enable.decode())
+        self.assertEqual(screen.render(b"\x1b[?1004h\x1b]52;c;clipboard\x07"), "")
+        self.assertEqual(screen.render(b"\x1b[?1000l"), "\x1b[?1000l")
 
     def test_oversize(self):
         with self.assertRaises(ConnectionError):

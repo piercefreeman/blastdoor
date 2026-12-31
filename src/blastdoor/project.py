@@ -1,11 +1,17 @@
 """A deliberately small YAML profile and a bounded Git object reader."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
 
+from . import bootstrap
+
 MAX_BYTES = 64 << 20
 MAX_FILES = 10000
+# Both controllers pass seconds to signal.alarm(), which accepts a C int.
+MAX_ALARM_MINUTES = (2**31 - 1) // 60
 SAFE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": "",
             "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -21,6 +27,12 @@ class Profile:
     minutes: int = 30
     max_requests: int = 20
     max_tokens: int = 4096
+    bash: bool = False
+    bootstrap: tuple[tuple[str, str], ...] = ()
+
+    def fingerprint(self):
+        data = json.dumps(asdict(self), default=str, sort_keys=True).encode()
+        return hashlib.sha256(data).hexdigest()
 
 
 def load(path):
@@ -30,15 +42,32 @@ def load(path):
     if len(raw) > 8192:
         raise ValueError("Profile exceeds 8 KiB")
     values = {}
-    # Flat YAML subset. Never deserialize tags, interpolate variables or accept duplicates.
+    # Restricted YAML subset. Command text stays inert on the host.
+    steps = []
+    script = []
+    in_bootstrap = False
     for num, line in enumerate(raw.decode().splitlines(), 1):
+        if in_bootstrap == "script" and (not line.strip() or line.startswith(" ")):
+            script.append(line)
+            continue
         if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if in_bootstrap and line.startswith(" "):
+            steps.append(bootstrap.parse_step(line, num))
+            continue
+        in_bootstrap = False
+        header = re.fullmatch(r"bootstrap: *(?:([|]-?) *)?(?:#.*)?", line)
+        if header:
+            if "bootstrap" in values:
+                raise ValueError("Duplicate bootstrap")
+            values["bootstrap"] = steps
+            in_bootstrap = "script" if header[1] else "list"
             continue
         match = re.fullmatch(r'([a-z_]+): +([a-zA-Z0-9./~_][a-zA-Z0-9./~_+-]*)(?: +#.*)? *', line)
         if not match:
             raise ValueError(f"Line {num}: expected key: value (plain scalars only)")
         key, val = match.groups()
-        if key not in Profile.__dataclass_fields__ or key in values:
+        if key == "bootstrap" or key not in Profile.__dataclass_fields__ or key in values:
             raise ValueError(f"Unknown or duplicate key: {key}")
         values[key] = val
     if not {"name", "source"} <= values.keys():
@@ -49,9 +78,22 @@ def load(path):
         raise ValueError("Use a Claude API model ID")
     if values.get("runtime", "reader") not in ("reader", "claude-code"):
         raise ValueError("runtime must be reader or claude-code")
+    if {"bash", "bootstrap"} & values.keys() and values.get("runtime") != "claude-code":
+        raise ValueError("bash and bootstrap require runtime: claude-code")
+    if "bootstrap" in values:
+        if script:
+            steps = bootstrap.parse_script(script)
+        if not steps:
+            raise ValueError("bootstrap needs at least one step")
+        values["bootstrap"] = tuple(steps)
+    if "bash" in values:
+        if values["bash"] not in ("true", "false"):
+            raise ValueError("Use bash: true or bash: false")
+        values["bash"] = values["bash"] == "true"
+    bootstrap.validate(values.get("bash", False), steps)
     if values.get("runtime") == "claude-code" and {"max_requests", "max_tokens"} & values.keys():
         raise ValueError("Claude Code controls its own usage. Remove max_requests and max_tokens.")
-    for key, minimum, maximum in (("minutes", 1, 60), ("max_requests", 1, 100), ("max_tokens", 256, 16384)):
+    for key, minimum, maximum in (("minutes", 1, MAX_ALARM_MINUTES), ("max_requests", 1, 100), ("max_tokens", 256, 16384)):
         if key in values:
             if not values[key].isdigit() or not minimum <= int(values[key]) <= maximum:
                 raise ValueError(f"{key} must be {minimum} to {maximum}")
@@ -136,4 +178,4 @@ class Snapshot:
             proc.wait()
 
     def describe(self):
-        return f"{self.commit[:12]} | {len(self.entries)} files | {self.total:,} bytes | {len(self.skipped)} excluded"
+        return f"{self.commit[:12]}  ({len(self.entries):,} files, {self.total:,} bytes, {len(self.skipped)} excluded)"

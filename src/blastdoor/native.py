@@ -16,9 +16,10 @@ import struct
 import sys
 import termios
 import threading
+import time
 import tty
 
-from . import vm, wire
+from . import bootstrap, ui, vm, wheels, wire
 from .image import SERVICE, VERSION
 
 
@@ -52,7 +53,9 @@ def login(home):
         return data
 
 
-def upload(sock, snapshot):
+def upload(sock, snapshot, packages=None):
+    if packages is not None:
+        wheels.negotiate(sock)
     sock.sendall(struct.pack("!I", len(snapshot.entries)))
     for entry, blob in zip(snapshot.entries, snapshot.blobs(), strict=True):
         name = entry.path.encode()
@@ -60,9 +63,38 @@ def upload(sock, snapshot):
         sock.sendall(blob)
         if wire.take(sock, 32) != hashlib.sha256(blob).digest():
             raise ConnectionError("Guest snapshot hash mismatch")
+    if packages is not None:
+        wheels.send(sock, *packages)
     tag, version = wire.receive(sock, (b"R", b"E"))
     if tag != b"R" or not version.startswith(VERSION.encode() + b" "):
         raise ConnectionError("Guest CLI preflight failed")
+    return version.endswith(bootstrap.CAPABILITY)
+
+
+def configure(sock, profile, supported):
+    if not (profile.bash or profile.bootstrap):
+        return
+    if not supported:
+        raise RuntimeError("Install an updated Claude Code guest with 'blastdoor bootstrap' in the root shell.")
+    start = time.monotonic()
+    if any(op in ("script", "run") for op, _ in profile.bootstrap):
+        ui.stage("Running", "guest bootstrap script")
+    wire.send(sock, b"B", bootstrap.encode(profile.bash, profile.bootstrap))
+    previous = sock.gettimeout()
+    try:
+        sock.settimeout(bootstrap.TIMEOUT + 5)
+        tag, result = wire.receive(sock, (b"B", b"E"))
+    finally:
+        sock.settimeout(previous)
+    if tag == b"E" or result:
+        if tag == b"E" and re.fullmatch(rb"Bootstrap step [0-9]{1,2} [a-z0-9 -]{1,60}", result):
+            raise RuntimeError(result.decode())
+        raise RuntimeError("Guest bootstrap failed")
+    count = sum(op not in ("uv", "native") for op, _ in profile.bootstrap)
+    if count:
+        ui.stage("Completed", f"{count} guest bootstrap step" + ("s" if count != 1 else ""), start)
+    if profile.bash:
+        ui.note("Claude may request Bash commands inside the VM.")
 
 
 def tls_destination(sock):
@@ -112,9 +144,9 @@ def outbound(host):
     raise ConnectionError("No public route to approved endpoint")
 
 
-def tunnel(limit):
+def tunnel(limit, unit):
     try:
-        with vm.connect(SERVICE, 4051, wire.TUNNEL) as guest:
+        with vm.connect(unit, 4051, wire.TUNNEL) as guest:
             host, hello = tls_destination(guest)
             with outbound(host) as dest:
                 dest.sendall(hello)
@@ -126,24 +158,57 @@ def tunnel(limit):
 
 
 class Screen:
-    """Pass visible text and basic TUI controls. Reject OSC, DCS and terminal queries."""
-    def __init__(self):
-        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self.escape = ""
+    """Stream visible text and allowlisted TUI controls across arbitrary PTY frames."""
+    CSI = re.compile(r"(?:[0-9;:]*[ABCDEFGHJKLMPSTXdfmsu]|\?(?:25|1049|2004)[hl])")
+
+    # Wheel events reach Claude through explicit bindings on the private tmux server.
+    MOUSE = re.compile(r"\?(?:1000|1002|1003|1006)[hl]")
+
+    def __init__(self, *, mouse=False):
+        self.mouse = mouse
+        # Recognize raw 8-bit control bytes without mistaking UTF-8 continuations for them.
+        self.decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+        self.state = "text"
+        self.string_escape = False
+        self.params = ""
 
     def render(self, data):
         out = []
         for c in self.decoder.decode(data):
+            if "\udc80" <= c <= "\udcff":
+                c = chr(ord(c) - 0xdc00) if c <= "\udc9f" else "\ufffd"
+            if c in "\x18\x1a":  # CAN or SUB cancels an incomplete sequence.
+                self.state = "text"
+                self.string_escape = False
+                continue
+            if self.state in ("osc", "string"):
+                # Drop the entire title, clipboard, hyperlink or device payload.
+                # ST can span frames. OSC also accepts BEL. Never buffer the payload.
+                if (c == "\x9c" or (self.string_escape and c == "\\")
+                        or (self.state == "osc" and c == "\x07")):
+                    self.state = "text"
+                self.string_escape = c == "\x1b"
+                continue
             if c == "\x1b":
-                self.escape = c
-            elif self.escape:
-                self.escape += c
-                if self.escape == "\x1b[":
-                    continue
-                if len(self.escape) > 64 or c not in "0123456789;?:":
-                    if re.fullmatch(r"\x1b\[(?:[0-9;:]*[ABCDEFGHJKLMPSTXdfmnsu]|\?(?:25|1049|2004)[hl])", self.escape) and c != "n":
-                        out.append(self.escape)
-                    self.escape = ""
+                self.state = "esc"
+            elif c == "\x9d" or (self.state == "esc" and c == "]"):
+                self.state = "osc"
+            elif c in "\x90\x98\x9e\x9f" or (self.state == "esc" and c in "PX^_k"):
+                self.state = "string"
+            elif c == "\x9b" or (self.state == "esc" and c == "["):
+                self.state = "csi"
+                self.params = ""
+            elif self.state == "csi":
+                if "@" <= c <= "~":
+                    sequence = self.params + c if self.params is not None else ""
+                    if self.CSI.fullmatch(sequence) or (self.mouse and self.MOUSE.fullmatch(sequence)):
+                        out.append("\x1b[" + sequence)
+                    self.state = "text"
+                elif self.params is not None:
+                    # Once invalid or too long, discard through the final byte.
+                    self.params = self.params + c if len(self.params) < 61 and c in "0123456789;?:" else None
+            elif self.state in ("esc", "intermediate"):
+                self.state = "intermediate" if " " <= c <= "/" else "text"
             elif c.isprintable() or c in "\r\n\b\t":
                 out.append(c)
         return "".join(out)
@@ -153,7 +218,7 @@ def dimensions():
     return struct.pack("!HH", *termios.tcgetwinsize(0))
 
 
-def interactive(sock, model):
+def interactive(sock, model, on_ready, unit):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("Claude Code requires a terminal")
     wire.send(sock, b"M", model.encode())
@@ -167,11 +232,12 @@ def interactive(sock, model):
         wire.send(sock, b"C", data)
     finally:
         data[:] = bytes(len(data))
-    screen = Screen()
+    screen = Screen(mouse=os.environ.get("BLASTDOOR_TMUX") == "1")
     limit = threading.BoundedSemaphore(12)
     saved = termios.tcgetattr(0)
     try:
         tty.setraw(0)
+        on_ready()
         while True:
             ready, _, _ = select.select([0, sock], [], [], .5)
             if sock in ready:
@@ -182,7 +248,7 @@ def interactive(sock, model):
                 elif tag == b"N":
                     if not limit.acquire(blocking=False):
                         raise ConnectionError("Claude relay concurrency limit reached")
-                    threading.Thread(target=tunnel, args=(limit,), daemon=True).start()
+                    threading.Thread(target=tunnel, args=(limit, unit), daemon=True).start()
                 elif tag == b"X" and data == b"\0":
                     return
                 else:
@@ -198,22 +264,29 @@ def interactive(sock, model):
                 size = new
     finally:
         termios.tcsetattr(0, termios.TCSAFLUSH, saved)
+        if screen.mouse:
+            sys.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")
         print("\x1b[?2004l\x1b[?1049l\x1b[?25h\x1b[0m", flush=True)
 
 
-def run(profile, snapshot, testing, report):
-    with vm.slot(SERVICE), vm.connect(SERVICE, 4050, wire.HELLO) as sock:
+def run(profile, snapshot, testing, report, ready=lambda: None, *, unit=SERVICE):
+    packages = wheels.prepare(snapshot, profile.bootstrap) if "uv" in dict(profile.bootstrap) else None
+    ui.stage("Starting", unit)
+    with vm.slot(unit), vm.connect(unit, 4050, wire.HELLO) as sock:
         signal.alarm(profile.minutes * 60)
         try:
-            upload(sock, snapshot)
+            supported = upload(sock, snapshot, packages)
+            configure(sock, profile, supported)
             if testing:
                 wire.send(sock, b"T")
-                if wire.receive(sock, (b"X",)) != (b"X", b"\0"):
-                    raise ConnectionError("Unexpected guest exit")
-                print(f"Verified snapshot and Claude Code {VERSION}. No login or relay used.")
+                if wire.receive(sock, (b"X", b"E")) != (b"X", b"\0"):
+                    raise ConnectionError("Guest tool checks failed")
+                ui.done("Verified", f"snapshot and Claude Code {VERSION}")
+                ui.note("No login or relay used.")
             else:
                 report(f"{profile.name} | Claude Code | {profile.model} | {profile.minutes} min")
-                print("Claude Code receives your session and can share project text with Anthropic. Ctrl-] disconnects.", flush=True)
-                interactive(sock, profile.model)
+                print("Claude Code receives your session and can share project text with Anthropic.", flush=True)
+                ui.note("Ctrl-] disconnects.")
+                interactive(sock, profile.model, ready, unit)
         finally:
             signal.alarm(0)

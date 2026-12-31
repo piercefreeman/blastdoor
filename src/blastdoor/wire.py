@@ -1,4 +1,5 @@
 """Small, length-bounded frames. No deserialization or log of frame contents."""
+import re
 import select
 import struct
 
@@ -7,6 +8,15 @@ HELLO = b"BDCLAUDE1"
 TUNNEL = b"BDTLS1"
 TARGETS = (b"api.anthropic.com", b"platform.claude.com")
 LIMIT = 65536
+WHEEL_MAGIC = b"BDUV"
+WHEEL_PROGRESS = b"uv-progress-v1"
+WHEEL_COUNT = 128
+WHEEL_LIMIT = 64 << 20
+WHEEL_TOTAL = 192 << 20
+
+
+def valid_wheel(name):
+    return re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._+-]{1,210}\.whl", name) is not None
 
 
 def take(sock, n):

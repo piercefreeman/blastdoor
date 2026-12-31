@@ -50,7 +50,6 @@ TasksMax=32
 MemoryMax=768M
 MemorySwapMax=0
 CPUQuota=100%
-RuntimeMaxSec=60min
 TimeoutStopSec=5s
 KillMode=control-group
 Restart=no

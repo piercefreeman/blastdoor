@@ -1,6 +1,5 @@
 """Build the separate native Claude Code guest. No dot-directories in the image."""
 import gzip
-import json
 import os
 from pathlib import Path
 import shutil
@@ -8,12 +7,34 @@ import subprocess
 import tempfile
 
 from . import vm
+from .host import admin
 from .project import SAFE_ENV
 
 VERSION = "2.1.358"
 CLI_SHA = "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"
-SERVICE = "blastdoor-claude.service"
-KIT = ("install.sh", SERVICE, "config.json", "initramfs.cpio.gz", "SHA256SUMS")
+SERVICE = vm.CLAUDE.unit
+
+# BusyBox already supplies these applets. Give common shell commands their usual names.
+APPLETS = """
+awk base64 basename cat chmod cmp cp cut date df diff dirname du echo env expr false
+find fold free grep head hexdump hostname id less ln ls md5sum mkdir mktemp mv nproc od paste
+printf ps pwd readlink realpath rm rmdir sed seq sha1sum sha256sum sha512sum sleep sort
+stat strings stty tail tee test time timeout touch tr true tty uname uniq wc which whoami xargs xxd
+""".split()
+EXTENSIONS = """
+_asyncio _bz2 _ctypes _decimal _hashlib _hmac _interpreters _lzma _multiprocessing _posixshmem _queue _sqlite3 _ssl _uuid
+_zoneinfo _zstd mmap readline resource termios
+""".split()
+LIBRARIES = """
+libc.so.6 libdl.so.2 libm.so.6 libpthread.so.0 librt.so.1 libexpat.so.1 libzstd.so.1
+libz.so.1 libtinfo.so.6 libcrypto.so.3 libssl.so.3 libpcre2-8.so.0 libgcc_s.so.1
+libstdc++.so.6 libreadline.so.8 libbz2.so.1.0 liblzma.so.5 libsqlite3.so.0 libuuid.so.1
+libjq.so.1 libonig.so.5 libcurl.so.4 libnghttp2.so.14 libidn2.so.0 librtmp.so.1
+libldap.so.2 liblber.so.2 libssh2.so.1 libpsl.so.5 libgssapi_krb5.so.2 libbrotlidec.so.1
+libunistring.so.5 libgnutls.so.30 libhogweed.so.6 libnettle.so.8 libgmp.so.10 libsasl2.so.2
+libkrb5.so.3 libk5crypto.so.3 libcom_err.so.2 libkrb5support.so.0 libbrotlicommon.so.1
+libp11-kit.so.0 libtasn1.so.6 libkeyutils.so.1 libresolv.so.2 libffi.so.8
+""".split()
 
 
 def populate(root):
@@ -24,31 +45,50 @@ def populate(root):
         dest.chmod(mode)
         return dest
 
-    for directory in ("dev", "proc", "home/claude", "tmp", "workspace"):
+    for directory in ("dev", "proc", "home/claude", "tmp", "workspace", "opt/deps"):
         (root / directory).mkdir(parents=True)
     put("init", vm.HOST / "claude-init", 0o755)
     put("trusted/guest.py", vm.HOST / "native_guest.py")
-    put("trusted/wire.py", Path(__file__).with_name("wire.py"))
+    put("trusted/guest_deps.py", vm.HOST / "guest_deps.py")
+    put("usr/bin/uv", "/usr/local/bin/uv", 0o755)
+    for name in ("pip", "pip3"):
+        path = root / "usr/bin" / name
+        path.write_text('#!/bin/bash\nexec /usr/bin/python3 -m pip "$@"\n')
+        path.chmod(0o755)
+    for module in ("wire.py", "bootstrap.py"):
+        put("trusted/" + module, Path(__file__).with_name(module))
     binary = put("usr/bin/claude", Path.home() / ".local/share/claude/versions" / VERSION, 0o755)
     if vm.digest(binary.read_bytes()) != CLI_SHA:
         raise ValueError("Unexpected Claude binary. Review and update the pinned release.")
+    put("usr/bin/blastdoor-check", vm.HOST / "guest_check.py", 0o755)
+    for tool in ("curl", "jq"):
+        put("opt/packages/" + tool, "/usr/bin/" + tool, 0o755)
+    wheel, = Path("/usr/share/python-wheels").glob("pip-*-py3-none-any.whl")
+    put("opt/packages/pip.whl", wheel)
     for tool in ("rg", "bash", "busybox"):
         put("bin/" + tool, "/usr/bin/" + tool, 0o755)
-    put("usr/bin/python3.14", "/usr/bin/python3.14", 0o755)
+    python = Path("/usr/bin/python3").resolve(strict=True)
+    if python.name != "python3.14":
+        raise ValueError("The guest requires the Python 3.14 standard library")
+    put("usr/bin/" + python.name, python, 0o755)
+    for name in ("python", "python3"):
+        (root / "usr/bin" / name).symlink_to(python.name)
     (root / "bin/sh").symlink_to("bash")
-    for name in ("cat", "ls", "env", "uname", "which", "grep", "pwd", "stty", "sleep", "tty"):
+    present = subprocess.check_output(["/usr/bin/busybox", "--list"], env=SAFE_ENV, text=True)
+    missing = set(APPLETS) - set(present.split())
+    if missing:
+        raise ValueError(f"Missing BusyBox applets: {', '.join(sorted(missing))}")
+    for name in APPLETS:
         (root / "bin" / name).symlink_to("busybox")
     lib = "lib/x86_64-linux-gnu/"
     put("lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2", 0o755)
-    for name in ("libc.so.6", "libdl.so.2", "libm.so.6", "libpthread.so.0", "librt.so.1",
-                 "libexpat.so.1", "libzstd.so.1", "libz.so.1", "libtinfo.so.6", "libcrypto.so.3",
-                 "libpcre2-8.so.0", "libgcc_s.so.1", "libstdc++.so.6"):
+    for name in LIBRARIES:
         put(lib + name, "/" + lib + name)
     stdlib = Path("/usr/lib/python3.14")
     for path in sorted(stdlib.rglob("*.py")):
         if not path.is_symlink() and path.name != "sitecustomize.py":
             put(path.relative_to("/"), path)
-    for ext in ("termios", "_hashlib", "resource"):
+    for ext in EXTENSIONS:
         path, = (stdlib / "lib-dynload").glob(ext + ".*.so")
         put(path.relative_to("/"), path)
     for name in ("etc/ssl/certs/ca-certificates.crt", "usr/share/terminfo/x/xterm-256color"):
@@ -68,7 +108,8 @@ def populate(root):
         os.utime(path, (0, 0), follow_symlinks=False)
 
 
-def prepare(out):
+def prepare(out, number=1):
+    service = vm.Service("claude-code", number)
     if vm.digest(vm.KERNEL.read_bytes()) != vm.PIN:
         raise ValueError("Review changed kernel before building")
     out = Path(out).resolve()
@@ -84,20 +125,5 @@ def prepare(out):
             raw.seek(0)
             with gzip.GzipFile(str(target), "wb", compresslevel=1, mtime=0) as archive:
                 shutil.copyfileobj(raw, archive, 1 << 20)
-    cfg = json.loads((vm.HOST / "config.json").read_text())
-    cfg["machine-config"].update(vcpu_count=2, mem_size_mib=4096)
-    (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    # Reuse the jailer and polkit restrictions with separate IDs, paths and unit.
-    for src, dest in (("blastdoor.service", SERVICE), ("install.sh", "install.sh")):
-        text = (vm.HOST / src).read_text().replace("blastdoor", "blastdoor-claude")
-        text = text.replace("Blastdoor diskless read-only", "Blastdoor Claude Code")
-        text = text.replace("MemoryMax=768M", "MemoryMax=5G").replace("CPUQuota=100%", "CPUQuota=200%")
-        text = text.replace("Blastdoor installed", "Blastdoor Claude Code installed")
-        (out / dest).write_text(text)
-    hashes = f"{vm.PIN}  vmlinux\n"
-    for name in ("config.json", target.name):
-        hashes += f"{vm.digest((out / name).read_bytes())}  {name}\n"
-    (out / "SHA256SUMS").write_text(hashes)
-    checks = "".join(f"{vm.digest((out / name).read_bytes())}  {name}\n" for name in KIT)
-    print(f"Prepared Claude Code {VERSION} in {out}. No project or login data included.")
-    print("Admin kit digest:", vm.digest(checks.encode()))
+    _, checks = vm.finish_kit(out, service)
+    return admin.kit_digest(checks)
