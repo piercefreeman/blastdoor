@@ -432,7 +432,7 @@ raise SystemExit(worker.main())
         app = r"""import os, tty
 tty.setraw(0)
 os.write(1, b'ready')
-for index, expected in enumerate((b'\x1b[5~', b'\x1b[6~', b'\x1b[<64;1;1M', b'\x1b[<65;1;1M')):
+for index, expected in enumerate((b'\x1b[<64;1;1M', b'\x1b[<65;1;1M') * 2):
     got = b''
     while len(got) < len(expected):
         got += os.read(0, len(expected)-len(got))

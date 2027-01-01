@@ -103,8 +103,7 @@ detached.
   scroll with the trackpad, drag to select, press ⌘C to copy and ⌘V to paste.
   Ctrl+C still interrupts a command in a shell.
 - **Older fullscreen guests** keep the conversation inside Claude. Reattach
-  with the current CLI to route the wheel to Claude. In Rex, sessions started
-  before Blastdoor tracked fullscreen mode may scroll in half-page steps.
+  with the current CLI to send one wheel event per trackpad tick to Claude.
   In this mode, dragging selects in tmux and copies on release if your terminal
   allows clipboard writes. For native selection, update the stopped guest with
   `blastdoor bootstrap` as root before your next run.
